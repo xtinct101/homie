@@ -1,0 +1,187 @@
+package labview
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"homie/internal/registry"
+)
+
+type testRegistry map[string]string
+
+func (f testRegistry) Digest(_ context.Context, r registry.Ref) (string, error) { return f[r.Tag], nil }
+func (f testRegistry) Tags(context.Context, registry.Ref) ([]string, error) {
+	return []string{"1.1", "1.2", "1.3-rc1", "2.1"}, nil
+}
+
+func TestUpdateWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	old, remote, newer, major, id := "sha256:"+Digest("old"), "sha256:"+Digest("remote"), "sha256:"+Digest("next"), "sha256:"+Digest("major"), "sha256:"+Digest("running")
+	fixture, _ := filepath.Abs("../web/testdata/lab")
+	bin := filepath.Join(dir, "lab")
+	// docker ps shows a stale tag. Inspect by immutable image ID and tolerate
+	// an incomplete batch (including an unrelated first row).
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+ *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s catalog:1.1';;
+ *"docker image inspect"*) test "$9" = '%s' || exit 1
+ echo 'other []'
+ echo '%s ["catalog@%s"]'
+ exit 1;;
+ *"sha256sum"*) echo "hash $(cat "$HOME/source")"; if [ -f "$HOME/include" ];then cat "$HOME/include";fi;;
+ *"{{json .Mounts}}"*) if [ -f "$HOME/mounts" ];then cat "$HOME/mounts";else echo '[]';fi;;
+ *"grep -E "*) if [ -f "$HOME/include" ];then echo '  - compose/catalog.yml';fi;;
+ *) exec "%s" "$@";;
+esac
+`, id, id, id, old, fixture)
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "source"), []byte("v1"), 0600)
+	reg := testRegistry{"1.1": remote, "1.2": newer, "2.1": major}
+	v := New(bin, "", nil)
+	v.reg = reg
+	if err := v.LoadUpdates(dir); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := v.CheckUpdates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := v.Report()
+	if len(r.Checks) != 1 || len(r.Checks[0].Candidates) != 3 {
+		t.Fatalf("%+v", r)
+	}
+	x := r.Checks[0]
+	if x.Local != old || x.ImageID != id || x.Candidates[0].Change != "Digest changed" || x.Candidates[1].Change != "Minor" || x.Candidates[2].Change != "Major" {
+		t.Fatal(x)
+	}
+	a := Action{What: "container", Do: "update", Guest: 110, Name: "catalog", Candidate: x.Candidates[1].Key}
+	p, err := v.Preview(ctx, a)
+	if err != nil || p.Update.To != "catalog:1.2" || p.Update.Target != newer || strings.Contains(p.Command, "python3") {
+		t.Fatal(p, err)
+	}
+	if _, err = v.Recheck(ctx, a, p); err != nil {
+		t.Fatal(err)
+	}
+	// Check the common lab layout with a service-specific include and
+	// a nonstandard in-container config destination.
+	include := filepath.Join(dir, "include")
+	mounts := filepath.Join(dir, "mounts")
+	os.WriteFile(include, []byte("initial include hash"), 0600)
+	os.WriteFile(mounts, []byte(`[{"Type":"bind","Source":"/srv/media/config/catalog","Destination":"/app/config","RW":true},{"Type":"bind","Source":"/private","Destination":"/secret","RW":false}]`), 0600)
+	review, err := v.Preview(ctx, a)
+	if err != nil || len(review.Blocked) != 0 || review.Update.Include != "/srv/media/compose/catalog.yml" || len(review.Update.Mounts) != 1 || !review.Update.Mounts[0].Supported {
+		t.Fatal(review, err)
+	}
+	os.WriteFile(include, []byte("changed include hash"), 0600)
+	if _, err = v.Recheck(ctx, a, review); err == nil {
+		t.Fatal("included source changed")
+	}
+	os.WriteFile(mounts, []byte(`[{"Type":"bind","Source":"/mnt/library","Destination":"/media","RW":true}]`), 0600)
+	blocked, err := v.Preview(ctx, a)
+	if err != nil || len(blocked.Blocked) != 1 || !strings.Contains(blocked.Blocked[0], "/media") || len(blocked.args) != 0 {
+		t.Fatal(blocked, err)
+	}
+	if _, _, err = v.Run(ctx, blocked, nil); err == nil {
+		t.Fatal("ran blocked review")
+	}
+	os.Remove(include)
+	os.Remove(mounts)
+	os.WriteFile(filepath.Join(dir, "source"), []byte("v2"), 0600)
+	if _, err = v.Recheck(ctx, a, p); err == nil {
+		t.Fatal("changed source")
+	}
+	reg["1.2"] = major
+	if _, err = v.Plan(ctx, a); err == nil {
+		t.Fatal("changed digest")
+	}
+	reg["1.2"] = newer
+	v.Protected = func() []string { return []string{"indexer"} }
+	if _, err = v.Plan(ctx, a); err == nil {
+		t.Fatal("protected sibling")
+	}
+	v.Protected = nil
+	a.Candidate = x.Candidates[2].Key
+	if _, err = v.Plan(ctx, a); err == nil {
+		t.Fatal("major")
+	}
+	if _, err = v.Plan(ctx, Action{What: "stack", Do: "update", Guest: 110, Name: "media"}); err == nil {
+		t.Fatal("broad pull allowed")
+	}
+	if err = v.SetCandidate(x.Candidates[1].Key, "skip", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = v.CheckUpdates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if seen := v.Report().Checks[0].Candidates[1].FirstSeen; seen == 0 || seen != x.Candidates[1].FirstSeen {
+		t.Fatal("observation time not preserved")
+	}
+	delete(reg, "1.2")
+	if err = v.CheckUpdates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v.Report().Checks[0].Problem == "" {
+		t.Fatal("registry outage masked")
+	}
+	if err = v.LoadUpdates(dir); err != nil {
+		t.Fatal(err)
+	}
+	reg["1.2"] = newer
+	if err = v.CheckUpdates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if x.Candidates[1].Skip {
+		t.Fatal("mutated published scan")
+	}
+	r, err = ReadUpdates(dir)
+	if err != nil || !r.Checks[0].Candidates[1].Skip {
+		t.Fatal(r, err)
+	}
+	if r.Checks[0].Candidates[1].FirstSeen != r.At {
+		t.Fatal("coverage gap did not reset observation time")
+	}
+	now := time.Now()
+	if msg, err := v.DailySummary(now); err != nil || !strings.Contains(msg, "2 image changes") {
+		t.Fatal(msg, err)
+	}
+	if msg, err := v.DailySummary(now); err != nil || msg != "" {
+		t.Fatal(msg, err)
+	}
+	os.WriteFile(filepath.Join(dir, "offline"), nil, 0600)
+	if err = v.CheckUpdates(ctx); err != nil || v.Report().Fresh() {
+		t.Fatal(err, "inventory failure treated as current")
+	}
+}
+
+func TestIncompleteAndExcluded(t *testing.T) {
+	d := "sha256:" + Digest("image")
+	s := scanCache{testRegistry{}, map[string]string{}, map[string][]string{}}
+	for _, ref := range []string{"redis:7", "redis:latest", "redis@" + d} {
+		x := ImageCheck{Image: ref}
+		s.compare(context.Background(), &x, []string{"redis@" + d})
+		if len(x.Candidates) != 0 || (x.Problem == "" && x.Excluded == "") {
+			t.Fatal(x)
+		}
+	}
+}
+
+func TestUpdateExclusions(t *testing.T) {
+	v := &View{}
+	for _, name := range []string{"payments-LIVE", "live-trading"} {
+		if hit(name, v.updateExclusions()) == "" {
+			t.Fatalf("%s must remain excluded without configuration", name)
+		}
+	}
+	v.Protected = func() []string { return []string{"accounting"} }
+	if hit("accounting", v.updateExclusions()) == "" || hit("catalog", v.updateExclusions()) != "" {
+		t.Fatal("configured update exclusions")
+	}
+}

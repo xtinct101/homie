@@ -1,0 +1,223 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shlex
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader("lab", os.path.join(HERE, "..", "bin", "lab"))
+_spec = importlib.util.spec_from_loader("lab", _loader)
+lab = importlib.util.module_from_spec(_spec)
+_loader.exec_module(lab)
+
+
+def ro(cmd):
+    return lab.read_only_reason(shlex.split(cmd))
+
+
+class ReadOnly(unittest.TestCase):
+    def test_allowed(self):
+        for cmd in [
+            "docker ps -a",
+            "docker logs --tail 200 jellyfin",
+            "docker compose -f /home/operator/docker/compose.yml ps",
+            "docker compose --project-directory /x config",
+            "docker container inspect sonarr",
+            "docker stats --no-stream",
+            "cat /home/operator/docker/compose.yml",
+            "df -h",
+            "journalctl -u docker --since today --no-pager",
+            "systemctl status docker",
+            "systemctl --failed",
+            "pct list",
+            "qm config 120",
+            "qm guest cmd 120 network-get-interfaces",
+            "pvesh get /cluster/resources",
+            "ip -br addr",
+            "find /home -name '*.yml'",
+            "curl -sS http://localhost:8096/health",
+            "ping -c 1 192.0.2.1",
+            "top -b -n 1",
+            "zpool status",
+            "ufw status",
+            "iptables -L -n",
+        ]:
+            self.assertIsNone(ro(cmd), cmd)
+
+    def test_refused(self):
+        for cmd in [
+            "docker compose up -d",
+            "docker compose -f x.yml down",
+            "docker rm -f x",
+            "docker restart jellyfin",
+            "docker logs -f jellyfin",
+            "docker stats",
+            "docker volume rm data",
+            "docker network create x",
+            "rm -rf /tmp/x",
+            "systemctl restart docker",
+            "pct stop 110",
+            "pct exec 110 -- rm -rf /",
+            "qm guest cmd 120 shutdown",
+            "qm start 120",
+            "pvesh set /nodes/x",
+            "pvesh create /x",
+            "find / -name x -delete",
+            "find / -exec rm {} ;",
+            "journalctl --vacuum-time=1d",
+            "tail -f /var/log/syslog",
+            "ip link set eth0 down",
+            "iptables -F",
+            "curl -X POST http://x",
+            "curl -o /etc/x http://x",
+            "sudo cat /etc/shadow",
+            "sh -c 'ls'",
+            "bash",
+            "apt install x",
+            "ufw disable",
+            "zfs destroy pool/x",
+            "ping 1.1.1.1",
+            "tee /etc/x",
+            "sed -i s/a/b/ f",
+        ]:
+            self.assertIsNotNone(ro(cmd), cmd)
+
+
+class Blocked(unittest.TestCase):
+    def test_blocked(self):
+        for text in [
+            "docker compose up -d --remove-orphans",
+            "pct destroy 110",
+            "qm destroy 120 --purge",
+            "docker system prune -a --volumes",
+            "docker volume rm media_config",
+            "docker compose down -v",
+            "rm -rf /",
+            "rm -fr /*",
+            "mkfs.ext4 /dev/sdb1",
+            "zpool destroy tank",
+            "dd if=/dev/zero of=/dev/sda",
+        ]:
+            self.assertIsNotNone(lab.blocked_reason(text), text)
+
+    def test_not_blocked(self):
+        for text in [
+            "docker compose up -d",
+            "docker compose down",
+            "rm -rf /tmp/build",
+            "systemctl restart docker",
+            "docker system prune -f",
+        ]:
+            self.assertIsNone(lab.blocked_reason(text), text)
+
+    def test_protected(self):
+        self.assertEqual(lab.protected_hit("docker restart PAYMENTS-live", ["payments-live"]), "payments-live")
+        self.assertIsNone(lab.protected_hit("docker restart sonarr", ["payments-live"]))
+
+
+class Remote(unittest.TestCase):
+    cfg = {"node_ssh": "pve", "guest_timeout": 300, "protected": []}
+
+    def test_lxc_quotes_args(self):
+        g = {"type": "lxc", "vmid": 110, "name": "media"}
+        cmd = lab.remote_command(self.cfg, g, ["cat", "x; rm -rf /"])
+        self.assertEqual(cmd, "sudo pct exec 110 -- cat 'x; rm -rf /'")
+
+    def test_qemu(self):
+        g = {"type": "qemu", "vmid": 120, "name": "vm"}
+        self.assertEqual(lab.remote_command(self.cfg, g, ["docker", "ps"]), "sudo qm guest exec 120 --timeout 300 -- docker ps")
+        self.assertIn("--pass-stdin 1", lab.remote_command(self.cfg, g, ["sh"], stdin=True))
+
+    def test_node_sudo_only_for_pve_tools(self):
+        g = {"type": "node", "vmid": None, "name": "node"}
+        self.assertEqual(lab.remote_command(self.cfg, g, ["pct", "list"]), "sudo pct list")
+        self.assertEqual(lab.remote_command(self.cfg, g, ["df", "-h"]), "df -h")
+
+
+class Main(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        cfg = os.path.join(self.dir, "lab.json")
+        with open(cfg, "w") as f:
+            json.dump({"node_ssh": "pve", "protected": ["payments-live"]}, f)
+        self.p = mock.patch.object(lab, "CONFIG", cfg)
+        self.p.start()
+        self.guests = mock.patch.object(lab, "guests", return_value=[
+            {"vmid": 110, "type": "lxc", "name": "media", "status": "running", "node": "n"},
+            {"vmid": 116, "type": "lxc", "name": "dev", "status": "running", "node": "n"},
+        ])
+        self.guests.start()
+
+    def tearDown(self):
+        self.p.stop()
+        self.guests.stop()
+
+    def test_ro_refuses_writes(self):
+        with self.assertRaisesRegex(lab.LabError, "not read-only"):
+            lab.main(["ro", "media", "--", "docker", "restart", "x"])
+
+    def test_run_refuses_orphans(self):
+        with self.assertRaisesRegex(lab.LabError, "remove-orphans"):
+            lab.main(["run", "media", "--", "docker", "compose", "up", "-d", "--remove-orphans"])
+
+    def test_protected_needs_flag(self):
+        with self.assertRaisesRegex(lab.LabError, "protected"):
+            lab.main(["run", "dev", "--", "docker", "restart", "payments-live"])
+        with mock.patch.object(lab, "execute", return_value=0) as ex:
+            self.assertEqual(lab.main(["run", "--protected", "dev", "--", "docker", "restart", "payments-live"]), 0)
+            ex.assert_called_once()
+
+    def test_ro_runs_by_name(self):
+        with mock.patch.object(lab, "execute", return_value=0) as ex:
+            lab.main(["ro", "media", "--", "docker", "ps"])
+            g, argv = ex.call_args.args[1], ex.call_args.args[2]
+            self.assertEqual(g["vmid"], 110)
+            self.assertEqual(argv, ["docker", "ps"])
+
+    def test_sensitive_put_does_not_touch_git(self):
+        with mock.patch.object(lab, "execute", return_value=0) as ex, mock.patch.object(lab, "git") as git, mock.patch("sys.stdout"):
+            for name in (".env", "app.env.local", "auth.json", "secrets/token"):
+                lab.put({}, {"type":"lxc"}, "/app/" + name, b"test")
+            self.assertEqual(ex.call_count, 4)
+            git.assert_not_called()
+
+    def test_stdin_for_compose_save(self):
+        with mock.patch.object(lab, "execute", return_value=0) as ex, mock.patch("sys.stdin") as stdin:
+            stdin.buffer.read.return_value = b"sample"
+            lab.main(["sh", "--protected", "--stdin", "dev", "cat"])
+            self.assertEqual(ex.call_args.kwargs["stdin"], b"sample")
+
+    def test_unknown_guest(self):
+        with self.assertRaisesRegex(lab.LabError, "no guest"):
+            lab.main(["ro", "nope", "--", "ls"])
+
+
+class Monitor(unittest.TestCase):
+    def test_usage(self):
+        for rest in ([], ["--data"], ["history", "/etc", "7d"], ["history", "node/a", "45d"]):
+            with self.assertRaisesRegex(lab.LabError, "usage"):
+                lab.monitor(rest)
+
+    def test_read(self):
+        with mock.patch.object(lab.subprocess, "run") as run:
+            lab.monitor(["history", "guest/110", "24h"])
+            run.assert_called_once_with(["homie", "monitor", "history", "guest/110", "24h"])
+
+    def test_native_reports(self):
+        for name in ("updates", "capabilities"):
+            with mock.patch.object(lab.subprocess, "run") as run:
+                lab.monitor([name])
+                run.assert_called_once_with(["homie", "monitor", name])
+            with self.assertRaises(lab.LabError):
+                lab.monitor([name, "--data=/tmp"])
+
+    def test_stats(self):
+        self.assertIsNone(ro("docker stats --no-stream --no-trunc --format '{{json .}}'"))
+        self.assertIsNotNone(ro("docker stats"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,214 @@
+package labview
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"homie/internal/registry"
+)
+
+//go:embed deploy.py
+var deployScript string
+
+// Only non-secret metadata may appear in the confirmation, audit or Git.
+type Deployment struct {
+	Host       int           `json:"host"`
+	Project    string        `json:"project"`
+	Service    string        `json:"service"`
+	Container  string        `json:"container"`
+	From       string        `json:"from"`
+	OldID      string        `json:"old_id"`
+	To         string        `json:"to"`
+	Target     string        `json:"target"`
+	Files      []string      `json:"files"`
+	SourceHash string        `json:"source_hash"`
+	Include    string        `json:"include,omitempty"`
+	Mounts     []UpdateMount `json:"mounts,omitempty"`
+}
+
+var serviceName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a Action) (*Plan, error) {
+	if c.State != "running" || !serviceName.MatchString(c.Service) {
+		return nil, errors.New("requires a running Compose service")
+	}
+	switch c.Health {
+	case "healthy":
+	case "", "none":
+		p.Blocked = append(p.Blocked, "This container has no Docker health check. Configure one and wait for it to pass before updating.")
+	default:
+		p.Blocked = append(p.Blocked, "The Docker health check is not passing. Restore service health before updating.")
+	}
+	var project *Stack
+	for i, s := range l.Stacks {
+		if s.GuestID == c.GuestID && s.Name == c.Stack {
+			project = &l.Stacks[i]
+		}
+	}
+	if project == nil || validProject(project) != nil {
+		return nil, errors.New("missing Compose source")
+	}
+	names := v.updateExclusions()
+	if c.Protected || project.Protected || hit(strings.Join([]string{c.Guest, c.Name, c.Stack, c.Service, c.Image, strings.Join(project.Files, " ")}, " "), names) != "" {
+		return nil, errors.New("protected workload or project excluded from updates")
+	}
+	for _, other := range l.Containers {
+		if other.GuestID == c.GuestID && other.Stack == c.Stack {
+			if other.Protected || hit(other.Name+" "+other.Service+" "+other.Image, names) != "" {
+				return nil, errors.New("protected project excluded")
+			}
+			if other.Service == c.Service && other.ID != c.ID {
+				return nil, errors.New("scaled services require manual review")
+			}
+		}
+	}
+	r := v.Report()
+	if !r.Fresh() {
+		return nil, errors.New("fresh scan required")
+	}
+	var d Deployment
+	for _, x := range r.Checks {
+		if x.Host != c.GuestID || x.ID != c.ID || x.Excluded != "" || x.Name != c.Name {
+			continue
+		}
+		for _, u := range x.Candidates {
+			if u.Key != a.Candidate || !u.Active() {
+				continue
+			}
+			if u.Change == "Major" {
+				return nil, errors.New("major releases require a separate migration plan")
+			}
+			ref, err := registry.Parse(x.Image)
+			if err != nil || !shaDigest.MatchString(u.Digest) || !shaDigest.MatchString(x.ImageID) || hit(x.Image, names) != "" {
+				return nil, errors.New("invalid or protected update")
+			}
+			to := x.Image
+			if ref.Tag != u.Tag {
+				minor, _ := registry.Newer(ref.Tag, []string{u.Tag})
+				if minor == "" || !serviceName.MatchString(u.Tag) {
+					return nil, errors.New("incompatible version")
+				}
+				to = strings.TrimSuffix(x.Image, ":"+ref.Tag) + ":" + u.Tag
+			}
+			ref.Tag = u.Tag
+			req, cancel := context.WithTimeout(ctx, 20*time.Second)
+			digest, err := v.reg.Digest(req, ref)
+			cancel()
+			if err != nil || digest != u.Digest {
+				return nil, errors.New("registry target changed or unavailable, scan again")
+			}
+			d = Deployment{Host: c.GuestID, Project: c.Stack, Service: c.Service, Container: c.ID, From: x.Image, OldID: x.ImageID, To: to, Target: digest, Files: project.Files}
+		}
+	}
+	if d.Target == "" {
+		return nil, errors.New("candidate no longer available for this container")
+	}
+	id := strconv.Itoa(c.GuestID)
+	sources := project.Files
+	if d.From != d.To && len(project.Files) == 1 {
+		// Only discover a literal service include in this project's compose/ directory.
+		// Execution validates its membership again before modifying the file.
+		pattern := "^[[:space:]]*-[[:space:]]+([.]/)?compose/" + regexp.QuoteMeta(c.Service) + "[.]ya?ml[[:space:]]*$"
+		if line, err := v.Out(ctx, "ro", id, "--", "grep", "-E", pattern, project.Files[0]); err == nil {
+			fields := strings.Fields(line)
+			if len(fields) == 2 && fields[0] == "-" {
+				rel := strings.TrimPrefix(fields[1], "./")
+				if rel == "compose/"+c.Service+".yml" || rel == "compose/"+c.Service+".yaml" {
+					d.Include = path.Join(project.Dir, rel)
+					sources = append([]string{project.Files[0]}, d.Include)
+				}
+			}
+		}
+	}
+	hashes, err := v.Out(ctx, append([]string{"ro", id, "--", "sha256sum", "--"}, sources...)...)
+	if err != nil || len(strings.Split(strings.TrimSpace(hashes), "\n")) != len(sources) {
+		return nil, errors.New("cannot verify Compose files")
+	}
+	d.SourceHash = Digest(hashes)
+	raw, err := v.Out(ctx, "ro", id, "--", "docker", "inspect", "--format", "{{json .Mounts}}", c.ID)
+	if err != nil {
+		return nil, errors.New("cannot verify data mounts")
+	}
+	d.Mounts, err = reviewMounts(raw, project.Dir, c.Service)
+	if err != nil {
+		return nil, err
+	}
+	p.Title = "Review " + c.Service
+	p.Summary = fmt.Sprintf("%s on %s · %s → %s", c.Stack, c.Guest, d.From, d.To)
+	p.Update = &d
+	for _, m := range d.Mounts {
+		if !m.Supported {
+			p.Blocked = append(p.Blocked, "Homie cannot safely archive "+m.Destination+". Check whether this path is shared and how to back it up before updating manually.")
+		}
+	}
+	if len(p.Blocked) > 0 {
+		return p, nil
+	}
+	p.Title = "Update " + c.Service
+	p.Summary += ". Recreates only this service and checks Docker health."
+	if len(d.Mounts) > 0 {
+		p.Summary += " Homie will stop the service, archive its writable data and verify the backup. Recovery after a failed upgrade is manual."
+	} else {
+		p.Summary += " No writable mounts. Homie will attempt image rollback if verification fails."
+	}
+	b, _ := json.Marshal(d)
+	p.Scope += "/" + a.Candidate + "/" + Digest(string(b))
+	p.Command = "lab sh " + id + " · " + c.Stack + "/" + c.Service + " · " + d.From + " (" + d.OldID + ") → " + d.To + " (" + d.Target + ") · back up, deploy, verify"
+	p.args = []string{"sh", id, "python3 -c " + shq(deployScript) + " " + shq(string(b))}
+	return p, nil
+}
+
+// Show the container path. Bind the confirmation to the host path without
+// copying that path into prompts, command arguments or the Git record.
+type UpdateMount struct {
+	Type        string `json:"type"`
+	Destination string `json:"destination"`
+	SourceHash  string `json:"source_hash"`
+	Supported   bool   `json:"supported"`
+}
+
+func reviewMounts(raw, dir, service string) ([]UpdateMount, error) {
+	var entries []struct {
+		Type, Source, Destination, Driver string
+		RW                                *bool
+	}
+	invalid := errors.New("cannot verify data mounts")
+	if json.Unmarshal([]byte(raw), &entries) != nil || entries == nil {
+		return nil, invalid
+	}
+	var mounts []UpdateMount
+	for _, m := range entries {
+		if m.RW == nil {
+			return nil, invalid
+		}
+		if !*m.RW {
+			continue
+		}
+		if m.Destination == "" || strings.ContainsAny(m.Destination, "\n\r") {
+			return nil, invalid
+		}
+		ok := m.Type == "volume" && m.Driver == "local"
+		if m.Type == "bind" {
+			ok = m.Destination == "/config"
+			for _, folder := range []string{"appdata", "config"} {
+				dedicated := path.Join(dir, folder, service)
+				if m.Source == dedicated || strings.HasPrefix(m.Source, dedicated+"/") {
+					ok = true
+				}
+			}
+		}
+		ok = ok && path.IsAbs(m.Source) && path.Clean(m.Source) == m.Source && m.Source != "/"
+		mounts = append(mounts, UpdateMount{m.Type, m.Destination, Digest(m.Source), ok})
+	}
+	sort.Slice(mounts, func(i, j int) bool { return mounts[i].Destination < mounts[j].Destination })
+	return mounts, nil
+}

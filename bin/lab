@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""lab: how Homie's agent reaches the home lab, with no agent on any guest.
+
+  lab list                          guests on the Proxmox node
+  lab ro   <target> -- <cmd...>     read-only command (checked, runs without approval)
+  lab run  <target> -- <cmd...>     any command (the agent runtime asks you first)
+  lab sh   <target> '<script>'      shell script, for pipes and redirects (asks first)
+  lab put  <target> <path>          write stdin to a file, keeping a git copy (asks first)
+  lab monitor capabilities          Homie features, settings and evidence sources
+  lab monitor updates               last registry scan, coverage and reviews
+  lab monitor alerts                active and recent incidents
+  lab monitor history guest/110 24h  local metric history
+
+<target> is "node", a guest ID (110) or a guest name (media). LXCs are reached with
+`pct exec`, VMs with `qm guest exec`, both over SSH to the node as homie-agent.
+
+Commands that touch a protected name (see /etc/homie/lab.json) need --protected,
+so the approval prompt shows it. Some commands are refused outright.
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+CONFIG = os.environ.get("HOMIE_LAB_CONFIG", "/etc/homie/lab.json")
+LAB_DIR = os.environ.get("HOMIE_LAB_DIR", "/srv/homie/lab")
+CACHE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "homie-lab-guests.json")
+
+# Commands the node runs as root through homie-agent's narrow sudoers entry.
+SUDO_TOOLS = {"pct", "qm", "pvesh", "pvesm", "journalctl"}
+
+# Refused in run, sh and put, whatever the approval. Each has a reason the agent sees.
+BLOCKED = [
+    (r"--remove-orphans", "never use --remove-orphans: stacks share projects through include: files"),
+    (r"\b(pct|qm)\s+destroy\b", "deleting a guest is not allowed from Homie; do it in the Proxmox UI"),
+    (r"\bdocker\s+system\s+prune\b[^\n]*--volumes", "pruning volumes deletes data"),
+    (r"\b(docker\s+volume\s+(rm|prune)|docker\s+compose\b[^\n]*\bdown\b[^\n]*(-v\b|--volumes))",
+     "removing Docker volumes deletes data; back it up and ask the user to do it"),
+    (r"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(-[a-zA-Z]*\s+)*/+(\s|$|\*)", "rm -r on / is never allowed"),
+    (r"\b(mkfs(\.\w+)?|wipefs|zpool\s+destroy|zfs\s+destroy|lvremove|vgremove|pvremove)\b",
+     "destroying disks, pools or volumes is not allowed from Homie"),
+    (r"\b(dd)\b[^\n]*\bof=/dev/", "writing raw devices is not allowed"),
+]
+
+
+class LabError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- read-only check
+
+def _has(args, *flags):
+    for a in args:
+        for f in flags:
+            if a == f or (f.startswith("--") and a.startswith(f + "=")):
+                return True
+            # short flags may be bundled: -rf, -nL
+            if len(f) == 2 and f[0] == "-" and f[1] != "-" and a.startswith("-") and not a.startswith("--") and f[1] in a[1:]:
+                return True
+    return False
+
+
+def _first_word(args, takes_value=()):
+    """First non-flag argument, skipping flags that take a value."""
+    skip = False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if a.startswith("-"):
+            if a in takes_value:
+                skip = True
+            continue
+        return i, a
+    return None, None
+
+
+PLAIN = {
+    "cat", "ls", "head", "tail", "wc", "stat", "df", "du", "free", "uptime", "uname", "hostname",
+    "id", "whoami", "ps", "ss", "lsblk", "findmnt", "date", "grep", "egrep", "fgrep", "zgrep", "zcat",
+    "sha256sum", "md5sum", "file", "readlink", "realpath", "getent", "lsof", "nproc", "lscpu",
+    "sensors", "pveversion", "which", "whereis", "lsusb", "lspci", "last", "w", "who", "tree",
+    "diff", "cmp", "basename", "dirname", "true", "echo", "netstat", "vmstat", "iostat", "mpstat",
+}
+
+DOCKER_RO = {"ps", "logs", "inspect", "images", "version", "info", "top", "port", "diff", "stats", "history"}
+DOCKER_GROUP_RO = {
+    "image": {"ls", "list", "inspect", "history"},
+    "container": {"ls", "list", "ps", "inspect", "logs", "top", "port", "diff", "stats"},
+    "network": {"ls", "list", "inspect"},
+    "volume": {"ls", "list", "inspect"},
+    "system": {"df", "info"},
+    "context": {"ls", "list", "inspect", "show"},
+}
+COMPOSE_RO = {"ls", "ps", "config", "logs", "images", "top", "version", "port"}
+COMPOSE_VALUE_FLAGS = {"-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "--ansi", "--progress", "--parallel"}
+
+SYSTEMCTL_RO = {"status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files", "list-timers", "list-sockets", "show", "cat", "list-dependencies", "--failed"}
+PCT_RO = {"list", "config", "status", "df", "listsnapshot", "pending", "cpusets"}
+QM_RO = {"list", "config", "status", "listsnapshot", "pending", "showcmd"}
+QM_GUEST_RO = {"info", "ping", "get-osinfo", "network-get-interfaces", "get-fsinfo", "get-host-name", "get-time", "get-timezone", "get-users", "get-vcpus", "get-memory-blocks"}
+
+
+def read_only_reason(argv):
+    """Return None when argv is read-only, else why it is not."""
+    if not argv:
+        return "no command"
+    cmd = os.path.basename(argv[0])
+    args = argv[1:]
+    if cmd == "sudo":
+        return "don't use sudo; lab adds it where needed"
+    if cmd in PLAIN:
+        if cmd == "tail" and _has(args, "-f", "-F", "--follow"):
+            return "tail -f never ends; use tail -n"
+        return None
+    if cmd == "find":
+        if _has(args, "-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"):
+            return "find with -exec/-delete/-fprint can change things"
+        return None
+    if cmd == "journalctl":
+        if _has(args, "--vacuum-size", "--vacuum-time", "--vacuum-files", "--rotate", "--flush", "--sync", "--relinquish-var", "--setup-keys", "-f", "--follow"):
+            return "that journalctl option changes the journal or never ends"
+        return None
+    if cmd == "dmesg":
+        if _has(args, "-C", "-c", "--clear", "--read-clear", "-D", "-E", "-n", "--console-off", "--console-on", "--console-level", "-w", "--follow"):
+            return "that dmesg option changes the kernel log or never ends"
+        return None
+    if cmd == "top":
+        return None if _has(args, "-b") else "top needs -b -n 1"
+    if cmd == "ping":
+        return None if _has(args, "-c") else "ping needs -c"
+    if cmd in ("ip",):
+        if any(a in ("set", "add", "del", "delete", "flush", "change", "replace", "append", "exec", "netns") for a in args):
+            return "ip with set/add/del/flush changes networking"
+        return None
+    if cmd == "systemctl":
+        _, sub = _first_word(args)
+        if sub is None and _has(args, "--failed"):
+            return None
+        return None if sub in SYSTEMCTL_RO else f"systemctl {sub} is not read-only"
+    if cmd in ("apt", "apt-cache"):
+        _, sub = _first_word(args)
+        return None if sub in ("list", "policy", "show", "search", "depends", "rdepends", "showpkg", "madison") else f"{cmd} {sub} is not read-only"
+    if cmd == "dpkg":
+        return None if args and args[0] in ("-l", "--list", "-L", "--listfiles", "-s", "--status", "-S", "--search", "--print-architecture", "--get-selections") else "only dpkg -l/-L/-s/-S"
+    if cmd == "dpkg-query":
+        return None
+    if cmd == "ufw":
+        return None if args[:1] == ["status"] or args[:2] == ["show", "raw"] else "only ufw status"
+    if cmd in ("iptables", "ip6tables", "iptables-save", "ip6tables-save"):
+        if cmd.endswith("-save"):
+            return None
+        if _has(args, "-A", "-D", "-I", "-R", "-F", "-X", "-P", "-N", "-E", "-Z", "--append", "--delete", "--insert", "--replace", "--flush", "--delete-chain", "--policy", "--new-chain", "--rename-chain", "--zero"):
+            return "that iptables option changes the firewall"
+        return None
+    if cmd == "nft":
+        _, sub = _first_word(args)
+        return None if sub == "list" else "only nft list"
+    if cmd == "smartctl":
+        if _has(args, "-s", "--smart", "-o", "--offlineauto", "-S", "--saveauto", "-t", "--test", "-X", "--abort", "--set"):
+            return "that smartctl option changes the disk"
+        return None
+    if cmd == "zpool":
+        _, sub = _first_word(args)
+        return None if sub in ("list", "status", "get", "iostat", "history", "events") else f"zpool {sub} is not read-only"
+    if cmd == "zfs":
+        _, sub = _first_word(args)
+        return None if sub in ("list", "get") else f"zfs {sub} is not read-only"
+    if cmd == "pvesm":
+        _, sub = _first_word(args)
+        return None if sub in ("status", "list", "path") else f"pvesm {sub} is not read-only"
+    if cmd == "pvesh":
+        _, sub = _first_word(args)
+        return None if sub in ("get", "ls", "usage") else "only pvesh get/ls"
+    if cmd == "pct":
+        _, sub = _first_word(args)
+        return None if sub in PCT_RO else f"pct {sub} is not read-only"
+    if cmd == "qm":
+        i, sub = _first_word(args)
+        if sub in QM_RO:
+            return None
+        if sub == "guest" and len(args) > i + 3 and args[i + 1] == "cmd" and args[i + 3] in QM_GUEST_RO:
+            return None
+        return f"qm {sub} is not read-only"
+    if cmd in ("timedatectl", "hostnamectl", "resolvectl", "loginctl", "networkctl"):
+        _, sub = _first_word(args)
+        return None if sub in (None, "status", "show", "list", "list-sessions", "list-users", "dns", "query", "statistics") else f"{cmd} {sub} is not read-only"
+    if cmd == "curl":
+        if _has(args, "-X", "--request", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json",
+                "-F", "--form", "-T", "--upload-file", "-o", "--output", "-O", "--remote-name", "-K", "--config", "-c", "--cookie-jar"):
+            return "curl that sends data or writes files is not read-only"
+        return None
+    if cmd == "docker":
+        return _docker_reason(args)
+    if cmd == "docker-compose":
+        return _compose_reason(args)
+    return f"{cmd} is not on the read-only list; use `lab run` so the user can approve it"
+
+
+def _docker_reason(args):
+    i, sub = _first_word(args, takes_value={"-H", "--host", "--context", "-c", "--config", "-l", "--log-level"})
+    if sub is None:
+        return "no docker subcommand"
+    rest = args[i + 1:]
+    if sub == "compose":
+        return _compose_reason(rest)
+    if sub in ("logs",) and _has(rest, "-f", "--follow"):
+        return "docker logs -f never ends; use --tail"
+    if sub == "stats" and not _has(rest, "--no-stream"):
+        return "docker stats needs --no-stream"
+    if sub in DOCKER_RO:
+        return None
+    if sub in DOCKER_GROUP_RO:
+        _, sub2 = _first_word(rest)
+        if sub2 in DOCKER_GROUP_RO[sub]:
+            if sub2 in ("logs",) and _has(rest, "-f", "--follow"):
+                return "logs -f never ends; use --tail"
+            if sub2 == "stats" and not _has(rest, "--no-stream"):
+                return "stats needs --no-stream"
+            return None
+        return f"docker {sub} {sub2} is not read-only"
+    return f"docker {sub} is not read-only"
+
+
+def _compose_reason(args):
+    i, sub = _first_word(args, takes_value=COMPOSE_VALUE_FLAGS)
+    if sub not in COMPOSE_RO:
+        return f"docker compose {sub} is not read-only"
+    if sub == "logs" and _has(args[i + 1:], "-f", "--follow"):
+        return "compose logs -f never ends; use --tail"
+    return None
+
+
+# ---------------------------------------------------------------- blocked + protected
+
+def blocked_reason(text):
+    for pattern, reason in BLOCKED:
+        if re.search(pattern, text):
+            return reason
+    return None
+
+
+def protected_hit(text, names):
+    low = text.lower()
+    for n in names:
+        if n and n.lower() in low:
+            return n
+    return None
+
+
+# ---------------------------------------------------------------- config + guests
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        raise LabError(f"{CONFIG} is missing; run the Homie installer")
+    cfg.setdefault("node_ssh", "pve")
+    cfg.setdefault("protected", [])
+    cfg.setdefault("guest_timeout", 300)
+    return cfg
+
+
+def ssh(cfg, remote, stdin=None, capture=False):
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", cfg["node_ssh"], remote]
+    if capture:
+        return subprocess.run(cmd, input=stdin, capture_output=True)
+    return subprocess.run(cmd, input=stdin)
+
+
+def guests(cfg, fresh=False):
+    if not fresh:
+        try:
+            if time.time() - os.path.getmtime(CACHE) < 60:
+                with open(CACHE) as f:
+                    return json.load(f)
+        except (OSError, ValueError):
+            pass
+    r = ssh(cfg, "sudo pvesh get /cluster/resources --type vm --output-format json", capture=True)
+    if r.returncode != 0:
+        raise LabError("can't list guests: " + r.stderr.decode(errors="replace").strip())
+    data = [{"vmid": g["vmid"], "type": g["type"], "name": g.get("name", ""), "status": g.get("status", ""), "node": g.get("node", "")}
+            for g in json.loads(r.stdout)]
+    data.sort(key=lambda g: g["vmid"])
+    try:
+        with open(CACHE, "w") as f:
+            json.dump(data, f)
+    except OSError:
+        pass
+    return data
+
+
+def resolve(cfg, target):
+    if target == "node":
+        return {"type": "node", "vmid": None, "name": "node"}
+    for fresh in (False, True):
+        for g in guests(cfg, fresh):
+            if str(g["vmid"]) == target or g["name"] == target:
+                return g
+    raise LabError(f"no guest called {target!r}; run `lab list`")
+
+
+def remote_command(cfg, g, argv, stdin=False):
+    """The command string the node's shell runs for argv on guest g."""
+    q = shlex.join(argv)
+    if g["type"] == "node":
+        if argv and argv[0] in SUDO_TOOLS:
+            return "sudo " + q
+        return q
+    if g["type"] == "lxc":
+        return f"sudo pct exec {int(g['vmid'])} -- {q}"
+    if g["type"] == "qemu":
+        extra = " --pass-stdin 1" if stdin else ""
+        return f"sudo qm guest exec {int(g['vmid'])} --timeout {int(cfg['guest_timeout'])}{extra} -- {q}"
+    raise LabError(f"unknown guest type {g['type']}")
+
+
+def execute(cfg, g, argv, stdin=None):
+    remote = remote_command(cfg, g, argv, stdin is not None)
+    if g["type"] != "qemu":
+        return ssh(cfg, remote, stdin=stdin).returncode
+    r = ssh(cfg, remote, stdin=stdin, capture=True)
+    if r.returncode != 0:
+        err = r.stderr.decode(errors="replace")
+        if "guest agent is not running" in err or "QEMU guest agent is not running" in err:
+            err += "\nThis VM has no running QEMU guest agent; ask the user to enable it.\n"
+        sys.stderr.write(err)
+        return r.returncode
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        sys.stdout.write(r.stdout.decode(errors="replace"))
+        return 0
+    sys.stdout.write(out.get("out-data", ""))
+    sys.stderr.write(out.get("err-data", ""))
+    if out.get("out-truncated") or out.get("err-truncated"):
+        sys.stderr.write("\n[output truncated by the guest agent]\n")
+    return int(out.get("exitcode", 0))
+
+
+# ---------------------------------------------------------------- put (git-tracked file writes)
+
+def git(*args):
+    subprocess.run(["git", "-C", LAB_DIR, *args], check=False, capture_output=True)
+
+
+def put(cfg, g, path, data):
+    if g["type"] == "node":
+        raise LabError("lab put can't write on the node; use `lab run node -- ...` for supported tools")
+    if not path.startswith("/"):
+        raise LabError("path must be absolute")
+    if ".." in path.split("/"):
+        raise LabError("use a canonical path")
+    # Credentials must never enter lab notes, staging or Git history.
+    if re.search(r"(?i)(^|/)([^/]*\.env(\.[^/]*)?|[^/]*\.(key|pem|p12|pfx|kdbx)|\.ssh|id_(rsa|ed25519|ecdsa)|[^/]*(secret|token|credential|password)[^/]*|auth\.json|shadow|\.netrc|\.pgpass)(/|$)", path):
+        rc = execute(cfg, g, ["sh", "-c", 'umask 077; cat > "$1"', "sh", path], stdin=data)
+        if rc:
+            raise LabError(f"writing sensitive file failed (exit {rc})")
+        print("wrote sensitive file without a Git copy")
+        return 0
+    mirror = os.path.join(LAB_DIR, "changes", f"{g['vmid']}-{g['name'] or g['type']}", path.lstrip("/"))
+    os.makedirs(os.path.dirname(mirror), exist_ok=True)
+    # Save what is there now, so the change has a diff and an undo.
+    before = subprocess.run(["ssh", "-o", "BatchMode=yes", cfg["node_ssh"], remote_command(cfg, g, ["cat", path])], capture_output=True)
+    old = None
+    if before.returncode == 0:
+        old = before.stdout
+        if g["type"] == "qemu":
+            try:
+                old = json.loads(old).get("out-data", "").encode()
+            except ValueError:
+                pass
+        with open(mirror, "wb") as f:
+            f.write(old)
+        git("add", "--", mirror)
+        git("commit", "-q", "-m", f"Before: {g['name']}:{path}", "--", mirror)
+    script = ["sh", "-c", 'cat > "$1"', "sh", path]
+    rc = execute(cfg, g, script, stdin=data)
+    if rc != 0:
+        raise LabError(f"writing {path} failed (exit {rc}); nothing was changed in git")
+    with open(mirror, "wb") as f:
+        f.write(data)
+    git("add", "--", mirror)
+    git("commit", "-q", "-m", f"Write {g['name']}:{path}", "--", mirror)
+    print(f"wrote {len(data)} bytes to {g['name'] or g['vmid']}:{path} (copy in {os.path.relpath(mirror, LAB_DIR)})")
+    return 0
+
+
+def monitor(rest):
+    if rest not in (["alerts"], ["updates"], ["capabilities"]) and not (len(rest) == 3 and rest[0] == "history"
+            and re.fullmatch(r"[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+){1,2}", rest[1])
+            and rest[2] in ("1h", "4h", "12h", "24h", "7d")):
+        raise LabError("usage: lab monitor capabilities | updates | alerts | lab monitor history guest/110 24h")
+    return subprocess.run(["homie", "monitor", *rest]).returncode
+
+
+# ---------------------------------------------------------------- main
+
+def split_dashdash(rest):
+    if "--" not in rest:
+        raise LabError("put -- between the target and the command: lab ro media -- docker ps")
+    i = rest.index("--")
+    return rest[:i], rest[i + 1:]
+
+
+def main(argv):
+    if len(argv) < 1 or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cfg = load_config()
+    sub, rest = argv[0], argv[1:]
+    protected_ok = False
+    if "--protected" in rest[:2]:
+        protected_ok = True
+        rest = [a for a in rest[:2] if a != "--protected"] + rest[2:]
+
+    if sub == "list" and "--json" in rest:
+        r = ssh(cfg, "sudo pvesh get /cluster/resources --output-format json", capture=True)
+        if r.returncode != 0:
+            raise LabError("can't list the cluster: " + r.stderr.decode(errors="replace").strip())
+        sys.stdout.write(r.stdout.decode())
+        return 0
+
+    if sub == "monitor":
+        return monitor(rest)
+
+    if sub == "list":
+        for g in guests(cfg, fresh=True):
+            print(f"{g['vmid']:>5}  {g['type']:<5}  {g['status']:<8}  {g['name']}")
+        return 0
+
+    if sub == "ro":
+        head, cmd = split_dashdash(rest)
+        if len(head) != 1:
+            raise LabError("usage: lab ro <target> -- <command...>")
+        why = read_only_reason(cmd)
+        if why:
+            raise LabError(f"not read-only: {why}")
+        return execute(cfg, resolve(cfg, head[0]), cmd)
+
+    if sub in ("run", "sh", "put"):
+        pass_stdin = sub == "sh" and rest[:1] == ["--stdin"]
+        if pass_stdin:
+            rest = rest[1:]
+        if sub == "run":
+            head, cmd = split_dashdash(rest)
+            if len(head) != 1:
+                raise LabError("usage: lab run <target> -- <command...>")
+            target, text = head[0], shlex.join(cmd)
+        elif sub == "sh":
+            if len(rest) != 2:
+                raise LabError("usage: lab sh <target> '<script>'")
+            target, text = rest
+            cmd = ["sh", "-c", text]
+        else:
+            if len(rest) != 2:
+                raise LabError("usage: lab put <target> <path>  (file content on stdin)")
+            target, text = rest
+        why = blocked_reason(text)
+        if why:
+            raise LabError(f"refused: {why}")
+        g = resolve(cfg, target)
+        hit = protected_hit(" ".join([text, g.get("name", "")]), cfg["protected"])
+        if hit and not protected_ok:
+            raise LabError(f"{hit!r} is protected. Explain the risk to the user, then rerun as `lab {sub} --protected ...` so they approve it knowingly")
+        if sub == "put":
+            return put(cfg, g, text, sys.stdin.buffer.read())
+        return execute(cfg, g, cmd, stdin=sys.stdin.buffer.read() if pass_stdin else None)
+
+    raise LabError(f"unknown subcommand {sub!r}; see `lab help`")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except LabError as e:
+        sys.stderr.write(f"lab: {e}\n")
+        sys.exit(2)

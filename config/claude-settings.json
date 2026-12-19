@@ -1,0 +1,40 @@
+{
+  "permissions": {
+    "defaultMode": "default",
+    "allow": [
+      "Bash(lab list)",
+      "Bash(lab help)",
+      "Bash(lab monitor *)",
+      "Read(//srv/homie/lab/**)",
+      "Edit(//srv/homie/lab/notes/**)",
+      "Edit(//srv/homie/lab/inventory.md)",
+      "Edit(//srv/homie/lab/standards.md)",
+      "Edit(//srv/homie/lab/questions.md)",
+      "Edit(//srv/homie/lab/checks/**)",
+      "Edit(//srv/homie/lab/.agents/skill-drafts/**)",
+      "Bash(git -C /srv/homie/lab *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git log *)",
+      "Bash(git diff *)",
+      "WebSearch",
+      "WebFetch"
+    ],
+    "ask": [
+      "Bash(*--protected*)",
+      "Bash(*-live*)",
+      "Edit(//srv/homie/lab/.agents/**)",
+      "Edit(//srv/homie/lab/AGENTS.md)"
+    ],
+    "deny": [
+      "Bash(*--remove-orphans*)",
+      "Bash(*pct destroy*)",
+      "Bash(*qm destroy*)",
+      "Read(//home/homie/.ssh/**)",
+      "Read(//etc/homie/**)",
+      "Edit(//usr/local/bin/lab)",
+      "Edit(//home/homie/.claude/**)",
+      "Edit(//home/homie/.codex/**)"
+    ]
+  }
+}

@@ -1,0 +1,43 @@
+# Build output (install.sh and deploy-from-mac.sh build ./homie)
+/homie
+/dist/
+*.test
+*.out
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+release-token
+homie-release.json
+lab.json
+*.db
+*.db-*
+*.sqlite*
+*.p12
+*.pfx
+*.tar.gz
+/.homie/
+/data/
+# Legacy installations
+/homeai
+/.homeai/
+/.homeai-backup-*/
+/node_modules/
+/bin/*-guest-linux-*
+/workers/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS and editor junk
+.DS_Store
+._*
+*.swp
+*~
+.idea/
+.vscode/

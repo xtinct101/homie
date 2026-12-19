@@ -1,0 +1,41 @@
+# Homie: these rules only decide what Codex runs without asking Homie. Every
+# other command goes to Homie, whose policy runs reads on its own (lab ro is
+# checked by lab itself), asks you about changes and secret files, and
+# refuses a few things outright.
+prefix_rule(
+    pattern = ["lab", ["list", "help", "monitor"]],
+    decision = "allow",
+    justification = "Read-only lab access; lab checks each command",
+    match = ["lab list", "lab monitor alerts"],
+    not_match = ["lab run media -- docker restart x"],
+)
+
+prefix_rule(
+    pattern = ["git", ["status", "log", "diff", "show", "add", "commit"]],
+    decision = "allow",
+    justification = "Committing notes in the lab folder",
+)
+
+prefix_rule(
+    pattern = ["lab", ["run", "sh", "put"]],
+    decision = "prompt",
+    justification = "Changes to the lab need your approval",
+)
+
+prefix_rule(
+    pattern = [["pct", "qm", "sudo"]],
+    decision = "forbidden",
+    justification = "Use the lab command, which reaches the node safely",
+)
+
+prefix_rule(
+    pattern = ["lab", "ro"],
+    decision = "prompt",
+    justification = "Homie checks each read (secret files such as .env ask first)",
+)
+
+prefix_rule(
+    pattern = [["cat", "head", "tail", "less", "more", "grep", "rg", "sed", "awk", "strings", "base64", "xxd", "od", "nl", "tac"]],
+    decision = "prompt",
+    justification = "Homie checks file reads so secret files ask first",
+)

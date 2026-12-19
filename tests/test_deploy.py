@@ -1,0 +1,173 @@
+"""Run the guest deployment transaction against a local Docker fixture."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from internal.labview import deploy
+
+
+class Deployment(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.addCleanup(os.umask, os.umask(0o077))
+        root = Path(temp.name).resolve()
+        self.file = root / "compose.yml"
+        self.original = 'services:\n  app:\n    image: "app:1.0" # keep\n'
+        self.file.write_text(self.original)
+        self.backups = root / 'backups'
+        self.plan = dict(service='app', project='media', container='original',
+                         files=[str(self.file)], old_id='before', target='sha256:target',
+                         source_hash=hashlib.sha256(b'hashes').hexdigest(), mounts=[],
+                         **{'from': 'app:1.0', 'to': 'app:1.1'})
+        self.events = []
+        self.tags = {'app:1.0': 'before', 'app@sha256:target': 'after'}
+        self.mounts = []
+        self.fail = False
+        self.fail_backup = False
+        for patch in (mock.patch.object(deploy, 'run', self.run_command),
+                      mock.patch.object(deploy.time, 'sleep'),
+                      mock.patch.object(deploy, 'BACKUPS', self.backups)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_command(self, *cmd):
+        self.events.append(cmd)
+        if cmd[0] == 'sha256sum':
+            return 'hashes'
+        if cmd[0] == 'du':
+            return '10 .'
+        if cmd[0] == 'tar':
+            if self.fail_backup:
+                raise RuntimeError('archive error')
+            return ''
+        if cmd[1] == 'compose':
+            if 'ps' in cmd:
+                return 'original' if '-aq' in cmd else 'current'
+            if 'config' in cmd:
+                if '--hash' in cmd:
+                    return 'app hash'
+                if self.plan.get('include'):
+                    self.assertNotIn(self.plan['include'], cmd)
+                image = (self.file.read_text().split('"') + ['app:1.0'])[1]
+                return json.dumps({'services': {'app': {'image': image}}})
+            if 'up' in cmd:
+                self.assertEqual(cmd[-1], 'app')
+                self.assertIn('--no-deps', cmd)
+                self.assertIn('never', cmd)
+                self.current = self.tags[self.file.read_text().split('"')[1]]
+                return ''
+        if cmd[1] == 'tag':
+            self.tags[cmd[3]] = self.tags.get(cmd[2], cmd[2])
+            return ''
+        if cmd[1] == 'image':
+            return json.dumps([{'Id': self.tags[cmd[-1]], 'Config': {}}])
+        if cmd[1] == 'container':
+            image = 'before' if cmd[-1] == 'original' else self.current
+            healthy = not (self.fail and image == 'after')
+            return json.dumps([dict(Image=image, Mounts=self.mounts, RestartCount=0,
+                                    Config=dict(Image='app:1.0', Labels={
+                                        'com.docker.compose.service': 'app',
+                                        'com.docker.compose.project': 'media',
+                                        'com.docker.compose.config-hash': 'hash'}),
+                                    State=dict(ExitCode=0, Running=(cmd[-1] != 'original' or ('docker', 'stop', '-t', '60', 'original') not in self.events),
+                                               Health=dict(Status='healthy' if healthy else 'unhealthy')))])
+        if cmd[1] in ('pull', 'ps', 'stop', 'start'):
+            return ''
+        raise AssertionError(cmd)
+
+    def test_service_only(self):
+        deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'after')
+        self.assertEqual(self.file.read_text(), self.original.replace('1.0', '1.1'))
+        self.assertEqual(next(self.backups.glob('*/compose-0.yml')).read_text(), self.original)
+        self.assertEqual(self.tags['homie-rollback:original'], 'before')
+
+    def test_same_tag_failure_restores_exact_id(self):
+        self.plan['to'] = self.plan['from']
+        self.fail = True
+        with self.assertRaisesRegex(deploy.Refused, 'health'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.tags['app:1.0'], 'before')
+        self.assertEqual(self.current, 'before')
+        self.assertEqual(self.file.read_text(), self.original)
+
+    def test_health_failure_rolls_back_stateless(self):
+        self.fail = True
+        with self.assertRaisesRegex(deploy.Refused, 'health'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'before')
+        self.assertEqual(self.file.read_text(), self.original)
+
+    def writable(self):
+        data = self.file.parent / 'app' / 'data'
+        data.mkdir(parents=True)
+        self.mounts = [dict(Source=str(data), Type='bind', Destination='/config', RW=True)]
+        self.plan['mounts'] = [dict(type='bind', destination='/config', supported=True,
+                                    source_hash=hashlib.sha256(str(data).encode()).hexdigest())]
+
+    def test_failed_backup_restarts_original(self):
+        self.writable()
+        self.fail_backup = True
+        with self.assertRaisesRegex(RuntimeError, 'archive'):
+            deploy.deploy(self.plan)
+        self.assertIn(('docker', 'start', 'original'), self.events)
+        self.assertFalse(any('up' in c for c in self.events))
+        self.assertEqual(self.file.read_text(), self.original)
+
+    def test_never_downgrade_migrated_data(self):
+        self.writable()
+        self.fail = True
+        with self.assertRaisesRegex(deploy.Refused, 'health'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'after')
+        self.assertEqual(sum('up' in c for c in self.events), 1)
+        self.assertTrue(any('--compare' in c for c in self.events))
+
+    def test_dedicated_app_directory_and_include(self):
+        root = self.file.parent
+        folder = root / 'config/app'
+        folder.mkdir(parents=True)
+        self.mounts = [dict(Source=str(folder), Type='bind', Destination='/app/config', RW=True)]
+        self.plan['mounts'] = [dict(type='bind', destination='/app/config', supported=True,
+                                    source_hash=hashlib.sha256(str(folder).encode()).hexdigest())]
+        parent = self.file
+        self.file = root / 'compose/app.yml'
+        self.file.parent.mkdir()
+        self.file.write_text(self.original)
+        top = 'include:\n  - compose/app.yml\n'
+        parent.write_text(top)
+        self.plan['include'] = str(self.file)
+        deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'after')
+        self.assertEqual(parent.read_text(), top)
+        self.assertEqual(self.file.read_text(), self.original.replace('1.0', '1.1'))
+        self.assertEqual(next(self.backups.glob('*/compose-1.yml')).read_text(), self.original)
+        self.assertTrue(any('--compare' in cmd and folder in map(Path, cmd) for cmd in self.events))
+
+    def test_unapproved_or_shared_path_does_not_stop_service(self):
+        self.writable()
+        self.mounts[0]['Destination'] = '/media'
+        with self.assertRaisesRegex(deploy.Refused, 'Mounts changed'):
+            deploy.deploy(self.plan)
+        self.plan['mounts'][0]['destination'] = '/media'
+        with self.assertRaisesRegex(deploy.Refused, 'custom backup'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('stop' in c or 'pull' in c for c in self.events))
+
+    def test_include_outside_project_is_refused(self):
+        self.plan['include'] = str(self.file.parent / 'other' / 'app.yml')
+        with self.assertRaisesRegex(deploy.Refused, 'Invalid Compose include'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('pull' in cmd for cmd in self.events))
+
+    def test_invalid_source(self):
+        self.file.write_text('image: ${APP_VERSION}')
+        with self.assertRaisesRegex(deploy.Refused, 'Compose editor'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('pull' in c for c in self.events))

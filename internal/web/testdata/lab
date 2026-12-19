@@ -1,0 +1,25 @@
+#!/bin/sh
+# Local fixture only. Never dispatch commands to guests.
+set -eu
+case "$*" in
+  "list --json")
+    if [ -f "$HOME/offline" ]; then exit 1; fi
+    echo '[{"type":"node","node":"pve","status":"online","cpu":0.23,"mem":12884901888,"maxmem":34359738368,"maxcpu":8},{"type":"storage","node":"pve","storage":"local","status":"available","disk":100000000000,"maxdisk":200000000000},{"type":"lxc","vmid":110,"name":"media","node":"pve","status":"running","maxcpu":4,"cpu":0.4,"mem":1073741824,"maxmem":4294967296,"disk":9100000000,"maxdisk":10000000000,"uptime":99999},{"type":"qemu","vmid":111,"name":"build","node":"pve","status":"stopped","maxmem":2147483648}]' ;;
+  *"/disks/list"*) echo '[{"devpath":"/dev/sda","model":"Test disk","health":"PASSED","size":2000000000000}]' ;;
+  *"pct config"*) echo 'net0: name=eth0,ip=10.0.0.1/24'; echo 'onboot: 1' ;;
+  *"qm config"*) echo 'onboot: 0' ;;
+  *"local/content"*) echo '[{"vmid":110,"ctime":'$(date +%s)'}]' ;;
+  *"/cluster/backup "*) echo '[{"enabled":1,"schedule":"02:00","vmid":"110"}]' ;;
+  *"/storage "*) echo '[{"storage":"local"}]' ;;
+  *"docker ps "*)
+    if [ -f "$HOME/error" ];then echo 'connection failed' >&2;exit 1;fi
+    echo '{"ID":"aa123","Names":"catalog","State":"running","Status":"Up 2 hours (healthy)","Image":"catalog:1.1","Labels":"com.docker.compose.project=media,com.docker.compose.service=catalog","Ports":"8080:80"}'
+    echo '{"ID":"bb456","Names":"indexer","State":"restarting","Status":"Restarting (1)","Image":"indexer:1.2","Labels":"com.docker.compose.project=media,com.docker.compose.service=indexer"}' ;;
+  *"docker compose ls "*) echo '[{"Name":"media","Status":"running(1), restarting(1)","ConfigFiles":"/srv/media/compose.yml"}]' ;;
+  *"docker inspect "*) printf 'aa123 0\nbb456 4\n' ;;
+  *"docker stats "*) echo '{"ID":"aa123","CPUPerc":"135.4%","MemPerc":"18.5%","MemUsage":"273MiB / 1.4GiB","NetIO":"1MB / 2MB","BlockIO":"3MB / 1MB"}' ;;
+  *"head -c "*) printf 'services:\n  catalog:\n    image: catalog:1.1\n' ;;
+  *"docker logs "*) echo 'Catalog is ready' ;;
+  "run "*|"sh "*) echo 'Simulated action' ;;
+  *) echo "unexpected fixture invocation" >&2; exit 1 ;;
+esac
