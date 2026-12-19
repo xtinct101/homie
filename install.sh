@@ -62,7 +62,7 @@ if [ ! -x "$HERE/homie" ]; then
     say "Building Homie"
     (cd "$HERE" && CGO_ENABLED=0 go build -trimpath -o homie ./cmd/homie)
   else
-    die "missing the homie program; run deploy-from-mac.sh (it builds it), or install Go here"
+    die "Missing Homie binary. Extract homie-install-linux-amd64.tar.gz from the latest GitHub release and run bash install.sh from the extracted directory."
   fi
 fi
 

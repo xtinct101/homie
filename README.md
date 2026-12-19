@@ -27,7 +27,7 @@ Monitoring and manual controls work without an AI account. For chat, lab discove
 
 ## Install Homie
 
-For a **new installation**, run the following in a root shell on your Proxmox node. This downloads the [latest stable installer](https://github.com/xtinct101/homie/releases/latest). You don’t need a Mac, Go, Git or a GitHub token.
+For a **new installation**, run the following in a root shell on your Proxmox node. The [latest stable installer](https://github.com/xtinct101/homie/releases/latest) includes the Homie binary and setup files. You don’t need Go, Git or a GitHub account.
 
 ```sh
 mkdir -p /root/homie-setup && cd /root/homie-setup &&

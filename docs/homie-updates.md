@@ -37,18 +37,18 @@ The private token lives in `$HOMIE_DATA/release-token` with mode 0600. Homie tes
 
 ## Manual update
 
-These steps support the existing Linux amd64 LXC installation with the standard Homie HTTPS systemd service. They require an administrator with SSH and sudo access on the Proxmox node. The Mac needs no Go toolchain or repository checkout.
+These steps support an existing Linux amd64 LXC with the standard Homie HTTPS systemd service. Use a computer with Bash, SSH, tar and either `sha256sum` or `shasum`. Your SSH account needs sudo access on the Proxmox node.
 
-1. In **Settings → Updates → Homie**, review the notes and open the exact GitHub release. Sign in to GitHub on the Mac if needed.
+1. In **Settings → Updates → Homie**, review the notes and open the exact GitHub release.
 2. Download the named `homie-vX.Y.Z-linux-amd64.tar.gz` asset and extract it. Use only the official release. The included checksums detect transfer errors. They are not an independent publisher signature.
 3. Wait for chats, approvals, backups and scheduled workload changes to finish. Take a current guest backup. The script cannot drain running jobs.
-4. In Terminal, change into the extracted folder and run the following command.
+4. In a terminal, change into the extracted folder and run the following command.
 
    ```sh
    bash update.sh
    ```
 
-   Enter the Proxmox SSH login and existing Homie guest name or ID. Alternatively, use `bash update.sh admin@pve.example.org ops` with your own node and guest. Type `update` to confirm and provide sudo credentials on the node when prompted.
+   Enter the Proxmox SSH login and existing Homie guest name or ID. Alternatively, use `bash update.sh admin@pve.example.org 250` with your own node and guest. Type `update` to confirm and provide sudo credentials on the node when prompted.
 5. After the script verifies the new version, reload Homie. Check **Settings → Updates** and confirm the displayed installed version.
 
 The script checks the bundle, verifies the running service and current version, backs up the old executables under `/var/backups/homie/release.*`, replaces `/usr/local/bin/homie` and `/usr/local/bin/lab`, restarts the service and enables the in-app updater. If startup or the version check fails, it attempts to restore both executables and verify the old service. If interrupted, use the printed backup directory to recover both files together. This backup does not restore application data.
@@ -70,4 +70,4 @@ The CI release job runs only for version tags after tests pass. It builds the ve
 
 To test a real update, leave an instance on `v0.1.4`, publish the reviewed `v0.1.5` draft as a stable release and click **Check now**. Confirm the installed and available versions, the alert and the download link. A stable release is visible to everyone. After an approved in-app upgrade, check again and confirm the alert clears.
 
-For local build verification, `bash release/package.sh v0.1.5` creates both archives under `dist/` without publishing. A normal Mac development deployment is labeled `dev` unless the working tree is clean and exactly matches a stable version tag.
+For local build verification, `bash release/package.sh v0.1.5` creates both archives under `dist/` without publishing. The packaging script embeds the supplied version. A plain `go build` uses `dev`.

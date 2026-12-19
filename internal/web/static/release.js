@@ -102,9 +102,9 @@ async function homieReleaseCard(box) {
     const path = st.package ? h('details', {class:'release-path'},
       h('summary', {}, 'Manual update instructions'),
       h('ol', {},
-        h('li', {}, 'On your Mac, download ', h('code',{},st.package), ' from the release and extract it.'),
+        h('li', {}, 'Download ', h('code',{},st.package), ' from the release and extract it on a computer with SSH access to the Proxmox node.'),
         h('li', {}, 'Wait for active chats, approvals and lab jobs to finish.'),
-        h('li', {}, 'Open Terminal in the extracted folder and run ', h('code',{},'bash update.sh'), '. Confirm the Proxmox node and guest before the restart.')))
+        h('li', {}, 'Open a terminal in the extracted folder and run ', h('code',{},'bash update.sh'), '. Confirm the Proxmox node and guest before the restart.')))
       : muted('Review the release page for installation instructions. No Linux amd64 update bundle was found.');
     set(box,
       h('div',{class:'spread'},actions(h('h2',{},'Homie'),badge(title,st.error || st.available ? 'a' : 'g')),

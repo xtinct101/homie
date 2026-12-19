@@ -94,12 +94,13 @@ Use **Settings → Access** to check protected names and the starting mode for n
 
 ## Building from source
 
-For development, clone the repository on a Mac with Go 1.26 or later, Git and SSH. Replace the example login with a sudo-capable account on your Proxmox node. This performs full provisioning. Untagged or modified builds identify themselves as `dev`.
+For development, use Git and Go 1.26 or later. These commands build a local `dev` binary and print its version. They leave your lab unchanged. To provision a guest, follow the [installation guide](../README.md#install-homie) on your Proxmox node.
 
 ```sh
 git clone https://github.com/xtinct101/homie.git
 cd homie
-./deploy-from-mac.sh admin@pve.example.org
+go build -trimpath -o homie ./cmd/homie
+./homie version
 ```
 
 Run `go vet ./...`, `go test -race ./...` and `python3 -m unittest discover -s tests` to check the source locally.

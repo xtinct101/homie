@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Manually run from the extracted release on the Mac.
+# Run from the extracted release on a computer with SSH access to Proxmox.
 set -euo pipefail
 cd "$(dirname "$0")"
-shasum -a 256 -c SHA256SUMS
+if command -v sha256sum >/dev/null; then
+  sha256sum -c SHA256SUMS
+else
+  shasum -a 256 -c SHA256SUMS
+fi
 node=${1:-}
 guest=${2:-}
 if [[ -z "$node" ]]; then read -r -p 'SSH login on Proxmox (user@node): ' node; fi

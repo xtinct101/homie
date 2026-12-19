@@ -24,7 +24,7 @@ jobs:
       - run: go build -o /tmp/homie ./cmd/homie
       - run: for f in internal/web/static/*.js; do node --check "$f"; done
       - run: python3 -m unittest discover -s tests
-      - run: for f in install.sh guest-setup.sh deploy-from-mac.sh release/*.sh; do bash -n "$f"; done
+      - run: for f in install.sh guest-setup.sh release/*.sh; do bash -n "$f"; done
 
   release:
     needs: test

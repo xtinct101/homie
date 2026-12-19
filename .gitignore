@@ -1,4 +1,4 @@
-# Build output (install.sh and deploy-from-mac.sh build ./homie)
+# Build output
 /homie
 /dist/
 *.test
