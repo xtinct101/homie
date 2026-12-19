@@ -53,6 +53,16 @@ func main() {
 	fs.Parse(args)
 
 	switch cmd {
+	case "install-updater":
+		if err := release.InstallWorker(version); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "update-worker":
+		if err := release.Worker(version); err != nil {
+			log.Fatal(err)
+		}
+		return
 	case "serve":
 	case "monitor":
 		if fs.NArg() == 1 && (fs.Arg(0) == "updates" || fs.Arg(0) == "capabilities") {
@@ -154,8 +164,9 @@ func main() {
 	mgr := agent.NewManager(st, pol, codex, claude)
 	host, _ := os.Hostname()
 	srv := &web.Server{
-		Releases: release.New(*data, version),
-		Store:    st, Agents: mgr, Codex: codex, Claude: claude, Policy: pol, LabDir: *labDir, Version: version,
+		Installer: release.LocalInstaller(),
+		Releases:  release.New(*data, version),
+		Store:     st, Agents: mgr, Codex: codex, Claude: claude, Policy: pol, LabDir: *labDir, Version: version,
 		Lab:     labview.New(*labBin, host, pol.ProtectedNames),
 		Monitor: mon,
 		BaseURL: strings.TrimRight(baseURL(*listen, *plain, *base), "/"),

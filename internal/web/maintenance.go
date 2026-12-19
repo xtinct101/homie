@@ -62,9 +62,13 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !s.beginWork() {
+				continue
+			}
 			if err := s.maintain(ctx); err != nil {
 				log.Printf("maintenance: %v", err)
 			}
+			s.work.RUnlock()
 		}
 	}
 }

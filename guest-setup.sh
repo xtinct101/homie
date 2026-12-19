@@ -125,6 +125,7 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable homie >/dev/null 2>&1
+/usr/local/bin/homie install-updater
 systemctl restart homie
 for _ in $(seq 1 20); do
   if curl -ksf --max-time 3 "https://127.0.0.1:$HOMIE_PORT/api/me" | jq -e 'has("needs_setup")' >/dev/null; then

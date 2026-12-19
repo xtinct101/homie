@@ -38,7 +38,7 @@ func (s *Server) scanLoop(ctx context.Context) {
 			if err != nil || validatePolicy(auto.Policy) != nil {
 				auto.Policy = store.DefaultPolicy()
 			}
-			if now.Sub(last) >= time.Duration(auto.Policy.ScanHours)*time.Hour {
+			if now.Sub(last) >= time.Duration(auto.Policy.ScanHours)*time.Hour && s.beginWork() {
 				if err := s.Lab.CheckUpdates(ctx); err != nil {
 					log.Printf("image scan: %v", err)
 				} else {
@@ -51,6 +51,7 @@ func (s *Server) scanLoop(ctx context.Context) {
 						}
 					}
 				}
+				s.work.RUnlock()
 			}
 			timer.Reset(time.Minute)
 		}
@@ -97,10 +98,14 @@ func (s *Server) dailyLoop(ctx context.Context) {
 			if cfg.LastCheck == day || now.Format("15:04") < at {
 				continue
 			}
+			if !s.beginWork() {
+				continue
+			}
 			s.Store.UpdateConfig(func(c *store.Config) { c.LastCheck = day })
 			if _, err := s.startCheck(ctx); err != nil {
 				log.Printf("daily check: %v", err)
 			}
+			s.work.RUnlock()
 		}
 	}
 }
@@ -133,7 +138,11 @@ func (s *Server) startCheck(ctx context.Context) (*store.Conv, error) {
 	if err := s.Agents.Send(c.ID, prompt, true); err != nil {
 		return nil, err
 	}
-	go s.finishCheck(c.ID, targets)
+	s.work.RLock()
+	go func() {
+		defer s.work.RUnlock()
+		s.finishCheck(c.ID, targets)
+	}()
 	return c, nil
 }
 

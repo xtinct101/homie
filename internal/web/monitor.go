@@ -39,7 +39,7 @@ func (s *Server) alerts(w http.ResponseWriter, r *http.Request) {
 		st := s.Releases.Status()
 		key := "homie-release:" + st.Latest
 		if _, dismissed := cfg.Dismissed[key]; !dismissed && st.Latest != "" && (st.Available || st.Development) {
-			detail := "Installed " + st.Installed + " · Manual update available"
+			detail := "Installed " + st.Installed + " · Review update"
 			if st.Development {
 				detail = "Development build · Compare the published version"
 			}

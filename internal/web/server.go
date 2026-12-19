@@ -34,6 +34,12 @@ import (
 var static embed.FS
 
 type Server struct {
+	work      sync.RWMutex
+	Installer interface {
+		Enabled() bool
+		Last() release.Job
+		Start(release.Request) (release.Job, error)
+	}
 	startScan func()
 	Releases  *release.Checker
 	Store     *store.Store
@@ -77,6 +83,7 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/state", s.state)
 	api("GET /api/homie/release", s.homieRelease)
 	api("POST /api/homie/release", s.homieRelease)
+	api("POST /api/homie/install", s.homieInstall)
 	api("POST /api/settings", s.saveSettings)
 	api("POST /api/settings/test-notify", s.testNotify)
 	api("POST /api/settings/password", s.changePassword)
@@ -198,6 +205,13 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 		if !s.valid(r) {
 			jsonErr(w, http.StatusUnauthorized, errors.New("sign in first"))
 			return
+		}
+		if r.Method != http.MethodGet && r.Pattern != "POST /api/homie/install" {
+			if !s.beginWork() {
+				jsonErr(w, http.StatusConflict, errors.New("Homie is updating. Retry after it restarts."))
+				return
+			}
+			defer s.work.RUnlock()
 		}
 		h(w, r)
 	})

@@ -42,7 +42,7 @@ The checksums catch damaged downloads. For independent inspection, review [the i
 
 The installer prints the new guest ID, a private setup link and a certificate fingerprint. Look for **OK: Homie can see your guests.** If the name `homie` is taken, the installer stops so you can [choose a different name or explicitly select a guest](docs/setup.md#installation-options).
 
-Already running Homie? Use **Settings → Updates → Homie** and the [manual update guide](docs/homie-updates.md). The versioned update archive serves a different purpose from the installer above.
+Already running Homie? Use **Settings → Updates → Homie** and the [update guide](docs/homie-updates.md). The versioned update archive serves a different purpose from the installer above.
 
 ## First sign-in
 
@@ -64,7 +64,7 @@ Check the commands and results in the conversation. New installs start chats in 
 
 | | What happens automatically | What you control |
 | --- | --- | --- |
-| **Homie** | Checks public GitHub releases every six hours. | Review the release and run the [manual updater](docs/homie-updates.md). Homie never installs itself. |
+| **Homie** | Checks public GitHub releases every six hours. | Review the release and choose **Update to…** in Settings. Installation always requires confirmation. [One-time setup for older installs](docs/homie-updates.md). |
 | **Docker services** | Scans running images every six hours by default. | Deployment starts in manual mode. You can [enroll individual services](docs/monitoring.md#automatic-maintenance) in scheduled maintenance. |
 
 For a manual update without a Docker health check, Homie verifies the image and watches for crashes or restarts for 30 seconds. Test the application afterward. A failing health check still blocks deployment.

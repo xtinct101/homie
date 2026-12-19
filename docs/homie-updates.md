@@ -1,6 +1,25 @@
 # Updating Homie
 
-Homie **checks for releases and notifies you**. You download the bundle and run the update yourself. Homie never downloads a release asset, installs software or restarts itself. Docker maintenance settings and AI permissions have no effect on this process.
+Homie checks for new versions every six hours. **Only you can start an installation from Settings → Updates → Homie.** Automatic Docker maintenance never installs a Homie release.
+
+## Update from your browser
+
+1. Choose **Check now** and open the release notes. Check for migration instructions and take a guest backup if needed.
+2. Wait for chats, approvals, scans, deployments and external backups to finish. Select **Update to** followed by the version. Confirm **Install … and restart**.
+3. Leave the page open. Homie checks the public release again, downloads the exact versioned archive, verifies its SHA-256 against the approved GitHub digest and backs up both installed executables. The dashboard briefly disconnects during the restart.
+4. The page reconnects and reloads when Homie verifies the new version. Check **Installed**. If you closed the page, return to **Settings → Updates** to see the result. If startup fails the worker attempts to restore both executables and verify the previous version.
+
+The updater supports the standard Linux amd64 LXC systemd installation. It needs outbound HTTPS to GitHub and its release asset hosts. It uses no AI account, SSH session or personal GitHub token. The worker independently checks the public stable release and rejects an altered digest, a different version or a downgrade. GitHub is the trusted release source. The digest is not an independent publisher signature.
+
+### Upgrading an older installation
+
+Versions through v0.1.3 only display manual instructions. Use the [manual update](#manual-update) once with an updater-enabled release to install the button and the local worker. You may go directly to that release. Development builds, private-only downloads and systems missing the worker still have the manual path.
+
+### If an update fails
+
+On the Homie guest, check `systemctl status homie homie-updater.socket` and `journalctl -u 'homie-updater@*' --no-pager -n 60`. The worker records the latest result in `/var/lib/homie-updater/status.json` and logs the executable backup under `/var/backups/homie/release.*`. If recovery failed, verify the running version and restore both files together before retrying. The updater leaves app data and lab notes in place. Executable rollback does not undo a database migration or restore user data.
+
+The installer enables `homie-updater.socket`, accessible to the local Homie group. Each request starts a separate systemd worker so stopping the dashboard does not cancel the installation. It accepts only a release version and digest. To disable in-app installation, run `systemctl disable --now homie-updater.socket` in the guest as root while idle. A manual installation enables it again.
 
 **Installing for the first time?** Use [the installer on the Proxmox node](../README.md#install-homie). The `homie-install-linux-amd64.tar.gz` archive provisions the guest. For an existing instance, use the versioned `homie-vX.Y.Z-linux-amd64.tar.gz` update archive below.
 
@@ -16,7 +35,7 @@ The checker selects the highest published stable `vMAJOR.MINOR.PATCH` version, i
 
 The private token lives in `$HOMIE_DATA/release-token` with mode 0600. Homie tests access before replacing a working token. The API returns only whether a credential is configured. The service account can read that file, so protect it and its backups. **Remove token** clears the local copy and cached private release details. Revoke the token on GitHub if it is no longer needed. The separate `homie-release.json` cache holds release metadata and notification state.
 
-## Install an available release
+## Manual update
 
 These steps support the existing Linux amd64 LXC installation with the standard Homie HTTPS systemd service. They require an administrator with SSH and sudo access on the Proxmox node. The Mac needs no Go toolchain or repository checkout.
 
@@ -32,9 +51,9 @@ These steps support the existing Linux amd64 LXC installation with the standard 
    Enter the Proxmox SSH login and existing Homie guest name or ID. Alternatively, use `bash update.sh admin@pve.example.org ops` with your own node and guest. Type `update` to confirm and provide sudo credentials on the node when prompted.
 5. After the script verifies the new version, reload Homie. Check **Settings → Updates** and confirm the displayed installed version.
 
-The script checks the bundle, verifies the running service and current version, backs up the old executables under `/var/backups/homie/release.*`, replaces only `/usr/local/bin/homie` and `/usr/local/bin/lab`, and restarts the service. If startup or the version check fails, it attempts to restore both executables and verify the old service. If interrupted, use the printed backup directory to recover both files together. This backup does not restore application data.
+The script checks the bundle, verifies the running service and current version, backs up the old executables under `/var/backups/homie/release.*`, replaces `/usr/local/bin/homie` and `/usr/local/bin/lab`, restarts the service and enables the in-app updater. If startup or the version check fails, it attempts to restore both executables and verify the old service. If interrupted, use the printed backup directory to recover both files together. This backup does not restore application data.
 
-The manual update leaves Proxmox provisioning, SSH, systemd configuration, agent runtimes, local instructions, skills and user data in place. For releases needing new dependencies, incompatible data migrations, skill refreshes or host changes, follow the explicit migration notes instead. Use the full installer for initial provisioning or intentional reprovisioning.
+The manual update leaves Proxmox provisioning, SSH, the main service configuration, agent runtimes, local instructions, skills and user data in place. Follow explicit migration notes for releases needing new dependencies, incompatible data migrations, skill refreshes or host changes. Use the full installer for initial provisioning or intentional reprovisioning.
 
 ## Publishing a release
 
@@ -43,12 +62,12 @@ Commit all intended changes, including new files. Tag a reviewed commit with a s
 ```sh
 git push origin main
 # Wait for the main CI run to pass, then tag that exact commit.
-git tag -a v0.1.4 -m "Homie v0.1.4"
-git push origin v0.1.4
+git tag -a v0.1.5 -m "Homie v0.1.5"
+git push origin v0.1.5
 ```
 
-The CI release job runs only for version tags after tests pass. It builds the versioned Linux binary with embedded assets, packages separate install and update archives, checks both and creates a **draft** GitHub release. Review the generated notes, add any prerequisites, and publish when ready. Leave incompatible releases in draft until their migration path is documented. Protect release tags and restrict write access.
+The CI release job runs only for version tags after tests pass. It builds the versioned Linux binary with embedded assets, packages separate install and update archives, checks both and creates a **draft** GitHub release. Review the generated notes, add any prerequisites, and publish when ready. For releases requiring provisioning or incompatible migrations, withhold the versioned update archive and provide explicit migration steps. Protect release tags and restrict write access.
 
-To test a real update, leave an instance on `v0.1.3`, publish the reviewed `v0.1.4` draft as a stable release and click **Check now**. Confirm the installed and available versions, the alert and the download link. A stable release is visible to everyone. After a manual upgrade, check again and confirm the alert clears.
+To test a real update, leave an instance on `v0.1.4`, publish the reviewed `v0.1.5` draft as a stable release and click **Check now**. Confirm the installed and available versions, the alert and the download link. A stable release is visible to everyone. After an approved in-app upgrade, check again and confirm the alert clears.
 
-For local build verification, `bash release/package.sh v0.1.4` creates both archives under `dist/` without publishing. A normal Mac development deployment is labeled `dev` unless the working tree is clean and exactly matches a stable version tag.
+For local build verification, `bash release/package.sh v0.1.5` creates both archives under `dist/` without publishing. A normal Mac development deployment is labeled `dev` unless the working tree is clean and exactly matches a stable version tag.

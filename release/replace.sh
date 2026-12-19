@@ -5,7 +5,9 @@ cd "$(dirname "$0")"
 umask 077
 exec 9>/run/homie-release.lock
 flock -n 9 || { echo 'Another update is in progress.' >&2; exit 1; }
-sha256sum -c SHA256SUMS
+# The worker already verified the complete archive against GitHub and
+# extracted only the binaries and version. Manual transfers verify here.
+if [[ ${1:-} != --worker ]]; then sha256sum -c SHA256SUMS; fi
 version=$(cat VERSION)
 [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $(uname -m) == x86_64 ]] || exit 1
 chmod 755 homie lab
@@ -14,7 +16,12 @@ chmod 755 homie lab
 bin=/usr/local/bin
 systemctl is-active --quiet homie
 old=$("$bin/homie" version)
-if [[ $old == "$version" ]]; then echo "Already running $old"; exit 0; fi
+if [[ ${1:-} == --worker && $old != "$2" ]]; then echo "Installed version changed." >&2; exit 1; fi
+if [[ $old == "$version" ]]; then
+  if [[ ${1:-} != --worker ]]; then "$bin/homie" install-updater; fi
+  echo "Already running $old"
+  exit 0
+fi
 if [[ $old == v* && $(printf '%s\n' "$old" "$version" | sort -V | tail -1) != "$version" ]]; then
   echo "Refusing downgrade from $old to $version." >&2
   exit 1
@@ -61,5 +68,6 @@ systemctl stop homie
 replace .
 systemctl start homie
 wait_ready "$version"
+if [[ ${1:-} != --worker ]]; then "$bin/homie" install-updater; fi
 trap - EXIT
 echo "Homie $version is running."

@@ -8,6 +8,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"homie/internal/store"
@@ -21,8 +22,9 @@ type Manager struct {
 	// Notify sends a phone alert; link is a path in the web app.
 	Notify func(title, body, link string)
 
-	mu   sync.Mutex
-	live map[string]*live
+	mu     sync.Mutex
+	live   map[string]*live
+	active atomic.Int32
 }
 
 type live struct {
@@ -238,7 +240,9 @@ func (m *Manager) send(convID, text string, readOnly, showUser bool) error {
 	m.mu.Lock()
 	l.turn = t
 	m.mu.Unlock()
+	m.active.Add(1)
 	go func() {
+		defer m.active.Add(-1)
 		status := "done"
 		err := rt.Run(ctx, t)
 		switch {
@@ -280,6 +284,9 @@ func (m *Manager) Stop(convID string) {
 		c()
 	}
 }
+
+// Busy includes pending approvals and the handoff between queued turns.
+func (m *Manager) Busy() bool { return m.active.Load() != 0 }
 
 // Running reports whether a turn is in progress.
 func (m *Manager) Running(convID string) bool {

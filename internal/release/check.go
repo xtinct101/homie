@@ -1,5 +1,5 @@
-// Package release checks published Homie metadata. It never fetches an asset
-// or runs an installation command.
+// Package release checks published Homie metadata. Installation requires
+// a separately confirmed request to the local update worker.
 package release
 
 import (
@@ -27,6 +27,7 @@ type Status struct {
 	Latest        string `json:"latest,omitempty"`
 	URL           string `json:"url"`
 	Package       string `json:"package,omitempty"`
+	Digest        string `json:"digest,omitempty"`
 	Notes         string `json:"notes,omitempty"`
 	Checked       int64  `json:"checked,omitempty"`
 	Successful    int64  `json:"successful,omitempty"`
@@ -58,6 +59,10 @@ func New(dir, version string) *Checker {
 	var saved cache
 	if data, err := os.ReadFile(filepath.Join(dir, "homie-release.json")); err == nil && json.Unmarshal(data, &saved) == nil {
 		c.state = saved
+		if saved.Installed != version {
+			// Refresh metadata on the first scheduled tick after an upgrade.
+			c.state.Checked = 0
+		}
 	}
 	_, err := os.Stat(c.tokenPath())
 	c.state.Connected = err == nil
@@ -99,6 +104,7 @@ func (c *Checker) compare(s *cache) {
 	} else {
 		s.Latest = ""
 		s.Package = ""
+		s.Digest = ""
 		s.Notes = ""
 	}
 }
@@ -110,7 +116,8 @@ type githubRelease struct {
 	Published  string `json:"published_at"`
 	Body       string `json:"body"`
 	Assets     []struct {
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		Digest string `json:"digest"`
 	} `json:"assets"`
 }
 
@@ -248,12 +255,14 @@ func (c *Checker) Check(parent context.Context, credential *string, send func(St
 	s.Latest = best.Tag
 	s.Notes = best.Body
 	s.Package = ""
+	s.Digest = ""
 	if notes := []rune(s.Notes); len(notes) > 3000 {
 		s.Notes = string(notes[:3000]) + "…"
 	}
 	for _, asset := range best.Assets {
 		if asset.Name == "homie-"+best.Tag+"-linux-amd64.tar.gz" {
 			s.Package = asset.Name
+			s.Digest = asset.Digest
 		}
 	}
 	c.compare(&s)

@@ -36,7 +36,14 @@ printf '{"version":"%s","needs_setup":false}' "$version"
 ''')
         self.executable(self.bin / 'homie', 'echo v2.0.0')
         self.executable(self.bin / 'lab', 'echo previous')
-        self.executable(self.root / 'homie', 'echo v2.1.0')
+        self.executable(self.root / 'homie', '''
+if [ "$1" = install-updater ]; then
+    touch "$FIXTURE/enabled"
+    test ! -f "$FIXTURE/enable-failure"
+else
+    echo v2.1.0
+fi
+''')
         self.executable(self.root / 'lab', 'echo next')
         (self.root / 'VERSION').write_text('v2.1.0\n')
         checks = ''.join(f'{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}\n'
@@ -47,15 +54,16 @@ printf '{"version":"%s","needs_setup":false}' "$version"
         path.write_text('#!/bin/sh\n' + content + '\n')
         path.chmod(0o755)
 
-    def install(self):
+    def install(self, *args):
         env = dict(os.environ, PATH=str(self.tools)+':'+os.environ['PATH'], FIXTURE=str(self.root))
-        return subprocess.run(['bash', self.script], cwd=self.root, env=env,
+        return subprocess.run(['bash', self.script, *args], cwd=self.root, env=env,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def test_manual_upgrade(self):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('v2.1.0', (self.bin/'homie').read_text())
+        self.assertTrue((self.root/'enabled').exists())
         self.assertIn('next', (self.bin/'lab').read_text())
         self.assertIn('v2.0.0', next((self.root/'backups').glob('*/homie')).read_text())
         self.assertEqual(self.install().returncode, 0)
@@ -73,3 +81,28 @@ printf '{"version":"%s","needs_setup":false}' "$version"
         (self.root/'lab').write_text('corrupt')
         self.assertNotEqual(self.install().returncode, 0)
         self.assertFalse((self.root/'events').exists())
+
+    def test_worker_uses_verified_payload_and_preserves_socket(self):
+        (self.root/'SHA256SUMS').unlink()
+        result = self.install('--worker', 'v2.0.0')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('Homie v2.1.0 is running.', result.stdout)
+        self.assertFalse((self.root/'enabled').exists())
+
+    def test_worker_detects_concurrent_change(self):
+        result = self.install('--worker', 'v1.9.0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('stop', (self.root/'events').read_text())
+
+    def test_worker_rolls_back_unhealthy_release(self):
+        (self.root/'unhealthy').touch()
+        result = self.install('--worker', 'v2.0.0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Verified v2.0.0 after rollback.', result.stdout)
+        self.assertIn('previous', (self.bin/'lab').read_text())
+
+    def test_manual_bootstrap_failure_restores_previous_release(self):
+        (self.root/'enable-failure').touch()
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Verified v2.0.0 after rollback.', result.stdout)
