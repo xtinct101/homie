@@ -194,6 +194,11 @@ func (s *Server) maintain(ctx context.Context) error {
 			events = append(events, e)
 			continue
 		}
+		if plan.Update != nil && plan.Update.RuntimeOnly {
+			e.Detail = "Automatic updates require a passing Docker health check"
+			events = append(events, e)
+			continue
+		}
 		if len(plan.Blocked) > 0 || plan.Update == nil || plan.Protected != "" || plan.Update.Container != x.ID || plan.Update.Target != c.Digest || len(plan.Update.Mounts) > 0 {
 			e.Detail = "Stateful or changed target requires manual review"
 			events = append(events, e)

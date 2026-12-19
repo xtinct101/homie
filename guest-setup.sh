@@ -10,7 +10,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo "-- packages"
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git jq python3 openssh-client nodejs npm less vim-tiny locales bubblewrap bsdutils >/dev/null
+apt-get install -y -qq ca-certificates curl git jq python3 openssh-client openssl nodejs npm less vim-tiny locales bubblewrap bsdutils >/dev/null
 sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen >/dev/null 2>&1 || true
 
 echo "-- Codex and Claude Code"
@@ -127,7 +127,11 @@ systemctl daemon-reload
 systemctl enable homie >/dev/null 2>&1
 systemctl restart homie
 for _ in $(seq 1 20); do
-  curl -ksf "https://127.0.0.1:$HOMIE_PORT/api/me" >/dev/null && break
+  if curl -ksf --max-time 3 "https://127.0.0.1:$HOMIE_PORT/api/me" | jq -e 'has("needs_setup")' >/dev/null; then
+    echo "-- Homie is answering on port $HOMIE_PORT"
+    exit 0
+  fi
   sleep 1
 done
-echo "-- done"
+echo "Homie did not respond on port $HOMIE_PORT. In the guest, check systemctl status homie and journalctl -u homie." >&2
+exit 1

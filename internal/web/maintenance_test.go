@@ -124,7 +124,7 @@ func (r *assessmentRuntime) Run(_ context.Context, t *agent.Turn) error {
 // registry recheck, guest command boundary, journal and audit. The fixture
 // never dispatches a Docker or SSH command.
 func TestScheduledUpdates(t *testing.T) {
-	for _, mode := range []string{"rules", "ai", "rollback", "protected", "changed", "mount"} {
+	for _, mode := range []string{"rules", "ai", "rollback", "protected", "changed", "mount", "no-check", "unhealthy", "starting"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("HOME", dir)
@@ -160,6 +160,11 @@ func TestScheduledUpdates(t *testing.T) {
 			repo := strings.Replace(strings.TrimPrefix(reg.URL, "http://"), "127.0.0.1", "localhost", 1) + "/catalog"
 			fixture, _ := filepath.Abs("testdata/lab")
 			script := fmt.Sprintf(`#!/bin/sh
+if [ -f "$HOME/status" ]; then
+ case "$*" in
+  *"docker ps "*) "%s" "$@" | sed "s/Up 2 hours (healthy)/$(cat "$HOME/status")/"; exit;;
+ esac
+fi
 case "$*" in
  *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s %s:1.2.0';;
  *"docker image inspect"*) echo '%s ["%s@%s"]';;
@@ -167,10 +172,11 @@ case "$*" in
  *"{{json .Mounts}}"*) if [ -e "$HOME/mount" ];then echo '[{"Type":"bind","RW":true,"Source":"/mnt/shared","Destination":"/data"}]';else echo '[]';fi;;
  "sh "*) echo write >> "$HOME/writes"
  if [ -e "$HOME/rollback" ];then echo "Restored and verified previous image.";exit 1;fi
+ if [ -e "$HOME/status" ];then echo "Verified exact image and stable container for 30 seconds.";exit;fi
  echo 'Verified exact image and healthy service.';;
  *) exec "%s" "$@";;
 esac
-`, id, repo, id, repo, local, fixture)
+`, fixture, id, repo, id, repo, local, fixture)
 			bin := filepath.Join(dir, "lab")
 			if err = os.WriteFile(bin, []byte(script), 0700); err != nil {
 				t.Fatal(err)
@@ -253,6 +259,14 @@ esac
 			if mode == "rollback" || mode == "mount" {
 				os.WriteFile(filepath.Join(dir, mode), nil, 0600)
 			}
+			// A healthy scan must not allow automation if the probe disappeared
+			// or stopped passing before the live plan was built.
+			status := map[string]string{"no-check": "Up 2 hours", "unhealthy": "Up 2 hours (unhealthy)", "starting": "Up 2 hours (health: starting)"}[mode]
+			if status != "" {
+				if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			mon.Record(&labview.Lab{}, time.Now())
 			for range 2 {
 				if err = s.maintain(ctx); err != nil {
@@ -264,6 +278,47 @@ esac
 				t.Fatal(a, err)
 			}
 			writes, _ := os.ReadFile(filepath.Join(dir, "writes"))
+			if status != "" {
+				if len(writes) > 0 || a.History[0].Result != "Held" {
+					t.Fatal("automation ran without a passing health check")
+				}
+				action := labview.Action{What: "container", Do: "update", Guest: 110, Name: "catalog", Candidate: r.Checks[0].Candidates[0].Key}
+				request := func(handler http.HandlerFunc, body any) *httptest.ResponseRecorder {
+					b, _ := json.Marshal(body)
+					w := httptest.NewRecorder()
+					handler(w, httptest.NewRequest("POST", "/", strings.NewReader(string(b))))
+					return w
+				}
+				for _, accept := range []bool{false, true} {
+					w := request(s.labPlan, action)
+					var plan labview.Plan
+					if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &plan) != nil || plan.Update == nil {
+						t.Fatal(w.Body)
+					}
+					if mode != "no-check" {
+						if plan.Token != "" || len(plan.Blocked) == 0 || plan.Update.RuntimeOnly {
+							t.Fatal("failed or pending health check allowed", w.Body)
+						}
+						return
+					}
+					if plan.Token == "" || !plan.Update.RuntimeOnly || len(plan.Blocked) > 0 {
+						t.Fatal(w.Body)
+					}
+					w = request(s.labRun, struct {
+						labview.Action
+						Token  string `json:"token"`
+						Accept bool   `json:"accept_runtime_only"`
+					}{action, plan.Token, accept})
+					if !accept && w.Code != 409 || accept && (w.Code != 200 || !strings.Contains(w.Body.String(), `"ok":true`)) {
+						t.Fatal(w.Code, w.Body)
+					}
+				}
+				writes, _ = os.ReadFile(filepath.Join(dir, "writes"))
+				if string(writes) != "write\n" || !strings.Contains(st.AuditLog(1)[0].Note, "check the application") {
+					t.Fatal("missing manual verification record", string(writes))
+				}
+				return
+			}
 			if mode == "protected" || mode == "changed" || mode == "mount" {
 				if len(writes) > 0 || a.History[0].Result != "Held" {
 					t.Fatal(string(writes), a)

@@ -333,6 +333,15 @@ select.field.sel{appearance:none;cursor:pointer;padding-right:31px;background:#1
 .settings-sections{display:grid;gap:16px;grid-template-columns:minmax(0,1fr);margin-top:22px}
 .settings-sections .card,.review .card,.setup .card{padding:22px;min-width:0;overflow-wrap:anywhere}
 .settings-sections h2,.review h2,.setup h2{font-size:16px;font-weight:600}
+.setup.stack{gap:14px;max-width:760px;margin-inline:auto}
+.setup h1,.setup h2,.setup p{margin:0}
+.setup p{margin-top:7px;line-height:1.5;color:var(--sub)}
+.setup .card{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.setup .card p{margin-top:0}
+.setup [role=status] p,.setup details[open]>summary{margin-block:8px}
+.setup .box,.setup .row{flex-wrap:wrap}
+.review-inventory{margin-bottom:16px}
+.review-inventory .md{overflow-x:auto}
 .settings-sections .modeopt{flex-wrap:nowrap}
 .settings-sections input[type=radio]{accent-color:var(--lime);flex:none}
 .settings-sections .box:not(.modeopt),.setup .box{border:0;border-top:1px solid var(--rule);border-radius:0;padding:14px 0}

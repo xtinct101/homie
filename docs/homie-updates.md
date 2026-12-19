@@ -2,6 +2,8 @@
 
 Homie **checks for releases and notifies you**. You download the bundle and run the update yourself. Homie never downloads a release asset, installs software or restarts itself. Docker maintenance settings and AI permissions have no effect on this process.
 
+**Installing for the first time?** Use [the installer on the Proxmox node](../README.md#install-homie). The `homie-install-linux-amd64.tar.gz` archive provisions the guest. For an existing instance, use the versioned `homie-vX.Y.Z-linux-amd64.tar.gz` update archive below.
+
 ## Set up release checks
 
 1. Open **Settings → Updates → Homie**. Select **Check now**. The public repository requires no GitHub token.
@@ -41,12 +43,12 @@ Commit all intended changes, including new files. Tag a reviewed commit with a s
 ```sh
 git push origin main
 # Wait for the main CI run to pass, then tag that exact commit.
-git tag -a v0.1.3 -m "Homie v0.1.3"
-git push origin v0.1.3
+git tag -a v0.1.4 -m "Homie v0.1.4"
+git push origin v0.1.4
 ```
 
-The CI release job runs only for version tags after tests pass. It builds the versioned Linux binary with embedded assets, packages the matching helper and manual scripts, checks the archive and creates a **draft** GitHub release. Review the generated notes, add any prerequisites, and publish when ready. Leave incompatible releases in draft until their migration path is documented. Protect release tags and restrict write access.
+The CI release job runs only for version tags after tests pass. It builds the versioned Linux binary with embedded assets, packages separate install and update archives, checks both and creates a **draft** GitHub release. Review the generated notes, add any prerequisites, and publish when ready. Leave incompatible releases in draft until their migration path is documented. Protect release tags and restrict write access.
 
-To test a real update, leave an instance on `v0.1.2`, publish the reviewed `v0.1.3` draft as a stable release and click **Check now**. Confirm the installed and available versions, the alert and the download link. A stable release is visible to everyone. After a manual upgrade, check again and confirm the alert clears.
+To test a real update, leave an instance on `v0.1.3`, publish the reviewed `v0.1.4` draft as a stable release and click **Check now**. Confirm the installed and available versions, the alert and the download link. A stable release is visible to everyone. After a manual upgrade, check again and confirm the alert clears.
 
-For local build verification, `bash release/package.sh v0.1.3` creates the archive under `dist/` without publishing. A normal Mac development deployment is labeled `dev` unless the working tree is clean and exactly matches a stable version tag.
+For local build verification, `bash release/package.sh v0.1.4` creates both archives under `dist/` without publishing. A normal Mac development deployment is labeled `dev` unless the working tree is clean and exactly matches a stable version tag.

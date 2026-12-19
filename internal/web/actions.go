@@ -57,7 +57,8 @@ func (s *Server) labPlan(w http.ResponseWriter, r *http.Request) {
 func (s *Server) labRun(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		labview.Action
-		Token string `json:"token"`
+		Token             string `json:"token"`
+		AcceptRuntimeOnly bool   `json:"accept_runtime_only"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -72,6 +73,10 @@ func (s *Server) labRun(w http.ResponseWriter, r *http.Request) {
 	}
 	a := in.Action
 	p := c.plan
+	if p.Update != nil && p.Update.RuntimeOnly && !in.AcceptRuntimeOnly {
+		jsonErr(w, 409, errors.New("review the update and confirm manual application verification"))
+		return
+	}
 	if !p.ReadOnly {
 		fresh, err := s.Lab.Recheck(r.Context(), a, p)
 		if err != nil {
@@ -110,11 +115,17 @@ func (s *Server) executePlan(ctx context.Context, p *labview.Plan, a labview.Act
 
 	if p.Update != nil {
 		note = "Update failed"
-		if code == 0 && !strings.Contains(out, "Verified exact image and healthy service.") {
+		success := "Verified exact image and healthy service."
+		if p.Update.RuntimeOnly {
+			success = "Verified exact image and stable container for 30 seconds."
+		}
+		if code == 0 && !strings.Contains(out, success) {
 			code = -1
 			out += "\nNo verification received. Inspect the service before retrying."
 		}
-		if code == 0 {
+		if code == 0 && p.Update.RuntimeOnly {
+			note = "Container stable · check the application manually"
+		} else if code == 0 {
 			note = "Verified"
 		} else if strings.Contains(out, "Restored and verified previous image.") {
 			note = "Rolled back"

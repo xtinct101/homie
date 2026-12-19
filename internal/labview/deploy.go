@@ -21,18 +21,19 @@ var deployScript string
 
 // Only non-secret metadata may appear in the confirmation, audit or Git.
 type Deployment struct {
-	Host       int           `json:"host"`
-	Project    string        `json:"project"`
-	Service    string        `json:"service"`
-	Container  string        `json:"container"`
-	From       string        `json:"from"`
-	OldID      string        `json:"old_id"`
-	To         string        `json:"to"`
-	Target     string        `json:"target"`
-	Files      []string      `json:"files"`
-	SourceHash string        `json:"source_hash"`
-	Include    string        `json:"include,omitempty"`
-	Mounts     []UpdateMount `json:"mounts,omitempty"`
+	Host        int           `json:"host"`
+	Project     string        `json:"project"`
+	Service     string        `json:"service"`
+	Container   string        `json:"container"`
+	From        string        `json:"from"`
+	OldID       string        `json:"old_id"`
+	To          string        `json:"to"`
+	Target      string        `json:"target"`
+	Files       []string      `json:"files"`
+	SourceHash  string        `json:"source_hash"`
+	Include     string        `json:"include,omitempty"`
+	Mounts      []UpdateMount `json:"mounts,omitempty"`
+	RuntimeOnly bool          `json:"runtime_only,omitempty"`
 }
 
 var serviceName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
@@ -41,11 +42,8 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	if c.State != "running" || !serviceName.MatchString(c.Service) {
 		return nil, errors.New("requires a running Compose service")
 	}
-	switch c.Health {
-	case "healthy":
-	case "", "none":
-		p.Blocked = append(p.Blocked, "This container has no Docker health check. Configure one and wait for it to pass before updating.")
-	default:
+	noCheck := c.Health == "" || c.Health == "none"
+	if !noCheck && c.Health != "healthy" {
 		p.Blocked = append(p.Blocked, "The Docker health check is not passing. Restore service health before updating.")
 	}
 	var project *Stack
@@ -112,6 +110,9 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	if d.Target == "" {
 		return nil, errors.New("candidate no longer available for this container")
 	}
+	// Bind the verification level to the reviewed container and confirmation.
+	// A failing or starting health check never qualifies for this path.
+	d.RuntimeOnly = noCheck
 	id := strconv.Itoa(c.GuestID)
 	sources := project.Files
 	if d.From != d.To && len(project.Files) == 1 {
@@ -154,7 +155,11 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 		return p, nil
 	}
 	p.Title = "Update " + c.Service
-	p.Summary += ". Recreates only this service and checks Docker health."
+	if d.RuntimeOnly {
+		p.Summary += ". Recreates only this service. You’ll need to verify the application afterward."
+	} else {
+		p.Summary += ". Recreates only this service and checks Docker health."
+	}
 	if len(d.Mounts) > 0 {
 		p.Summary += " Homie will stop the service, archive its writable data and verify the backup. Recovery after a failed upgrade is manual."
 	} else {

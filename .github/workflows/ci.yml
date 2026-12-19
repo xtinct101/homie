@@ -39,18 +39,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Build and check the manual update bundle
+      - name: Build and check fresh install and manual update bundles
         run: |
           bash release/package.sh "$GITHUB_REF_NAME"
           name="homie-$GITHUB_REF_NAME-linux-amd64"
-          tar -xzf "dist/$name.tar.gz" -C dist
-          cd "dist/$name"
-          sha256sum -c SHA256SUMS
-          test "$(./homie version)" = "$GITHUB_REF_NAME"
-          ./lab help
+          for bundle in "$name" homie-install-linux-amd64; do
+            tar -xzf "dist/$bundle.tar.gz" -C dist
+            (cd "dist/$bundle" && sha256sum -c SHA256SUMS && test "$(./homie version)" = "$GITHUB_REF_NAME")
+          done
+          "dist/$name/lab" help
+          cd dist/homie-install-linux-amd64
+          bash install.sh --help
+          bin/lab help
+          test -f lab-template/.claude/skills/learn-lab/SKILL.md
+          cmp homie "../$name/homie"
       - name: Prepare release for review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
-            --title "Homie $GITHUB_REF_NAME" "dist/homie-$GITHUB_REF_NAME-linux-amd64.tar.gz"
+            --title "Homie $GITHUB_REF_NAME" "dist/homie-$GITHUB_REF_NAME-linux-amd64.tar.gz" \
+            dist/homie-install-linux-amd64.tar.gz

@@ -286,61 +286,102 @@ function renderLogin() {
 async function renderSetup(main) {
   if (S.me && S.me.needs_setup) {
     const code = new URLSearchParams(location.search).get('code') || '';
-    const pw = h('input', { class: 'field', type: 'password', id: 'pw', autocomplete: 'new-password', placeholder: 'At least 8 characters' });
-    const codeIn = h('input', { class: 'field mono', id: 'code', value: code, placeholder: 'From the installer, like K7QM-29XD' });
-    const err = h('div');
+    const pw = h('input', { class: 'field', type: 'password', id: 'pw', required: true, minlength: 8, autocomplete: 'new-password', placeholder: 'At least 8 characters' });
+    const codeIn = h('input', { class: 'field mono', id: 'code', required: true, value: code, autocomplete: 'off', placeholder: 'Code from the Proxmox installer' });
+    const codeField = h('div', { hidden: !!code }, h('label', { class: 'lbl', for: 'code' }, 'Setup code'), codeIn);
+    const err = h('div', { role: 'alert' });
+    const next = h('button', { class: 'btn p', type: 'submit' }, 'Create password');
     const submit = async (e) => {
       e.preventDefault();
-      try { await api('POST', '/api/setup', { code: codeIn.value, password: pw.value }); history.replaceState(null, '', '/#setup'); S.me = await api('GET', '/api/me'); await refreshState(); render(); } catch (x) { set(err, h('div', { class: 'err' }, x.message)); }
+      next.disabled = true;
+      try {
+        await api('POST', '/api/setup', { code: codeIn.value, password: pw.value });
+        history.replaceState(null, '', '/#setup');
+        await boot();
+      } catch (x) {
+        codeField.hidden = false;
+        set(err, h('div', { class: 'err' }, x.message));
+        next.disabled = false;
+      }
     };
     set(root, h('main', { class: 'narrow' },
-      h('p', { class: 'kicker' }, 'GET STARTED'), h('h1', { class: 'big' }, 'Set up Homie'),
+      h('div', { class: 'brand', style: 'margin-bottom:24px' }, icon('terminal',22), 'homie'),
+      h('h1', { class: 'big' }, 'Welcome to Homie'),
+      h('p', { class: 'mu' }, 'See your Proxmox guests, Docker services and alerts in one place. You can connect an AI assistant after setup.'),
       h('form', { class: 'card stack', onsubmit: submit },
-        err,
-        code ? null : h('div', {}, h('label', { class: 'lbl', for: 'code' }, 'Setup code'), codeIn),
-        h('div', {}, h('label', { class: 'lbl', for: 'pw' }, 'Choose a password'), pw),
-        h('div', { class: 'row', style: 'justify-content:flex-end' }, h('button', { class: 'btn p', type: 'submit' }, 'Continue')))));
-    if (code) codeIn.value = code;
-    pw.focus();
+        err, codeField,
+        h('div', {}, h('label', { class: 'lbl', for: 'pw' }, 'Homie admin password'), pw,
+          muted('Choose a unique password. Anyone with this password can manage your lab.')),
+        next)));
+    (code ? pw : codeIn).focus();
     return;
   }
   if (!S.state) await refreshState();
   main.classList.add('reading');
-  const page = h('div', { class: 'setup' }, muted('Checking lab connections…'));
-  main.append(page);
-  const draw = async () => {
-    let lab = null;
-    try { lab = await api('GET', '/api/lab'); } catch (e) { lab = { errors: [e.message], guests: [] }; }
-    const node = (lab.nodes || [])[0];
-    const accounts = h('div', { style: 'display:flex;flex-direction:column;gap:8px' });
-    const notifyIn = h('input', { class: 'field', id: 'ntfy', placeholder: 'ntfy topic, Discord webhook or Telegram URL', value: S.state.notify || '' });
-    const models = modelsEditor();
-    set(page,
-      h('p', { class: 'kicker' }, 'CONNECTIONS'), h('h1', { class: 'big' }, 'Set up Homie'),
-      h('div', { class: 'card stack' },
-        h('div', {}, h('div', { style: 'font-weight:600;margin-bottom:4px' }, 'AI accounts'),
-          h('p', { class: 'mu', style: 'margin:0 0 10px;font-size:13px' }, 'Use one or both. You pick which one for each conversation.'), accounts),
-        h('div', {}, h('div', { style: 'font-weight:600;margin-bottom:4px' }, 'Models'),
-          h('p', { class: 'mu', style: 'margin:0 0 10px;font-size:13px' }, 'Studying your lab and writing its skills shape everything Homie does later, so Homie suggests the strongest model and high effort for that. Chats use a faster setting; you can switch models in any chat.'), models),
-        h('div', {}, h('div', { style: 'font-weight:600;margin-bottom:6px' }, 'Proxmox'),
-          lab.errors && lab.errors.length && !node ? h('div', { class: 'err' }, 'Homie can\'t reach the node yet: ' + lab.errors[0]) :
-            h('div', { class: 'box' }, h('span', { class: 'pill' }, 'Connected'),
-              h('span', {}, (node ? node.name : 'node') + ' · ' + (lab.guests || []).length + ' containers and VMs found')),
-          h('p', { class: 'mu', style: 'margin:10px 0 4px;font-size:13px' }, 'Protected (Homie always warns and asks before touching these):'),
-          protectedEditor()),
-        h('div', {}, h('label', { class: 'lbl', for: 'ntfy' }, 'Notifications ', h('span', { class: 'mu', style: 'font-weight:400' }, '(optional)')),
-          h('p', { class: 'mu', style: 'margin:0 0 8px;font-size:13px' }, 'Homie monitors the lab around the clock. It sends alerts, the daily check and approval requests here. Use an ntfy topic (like my-lab-alerts), a Discord webhook URL, or a Telegram sendMessage URL with chat_id.'),
-          notifyIn),
-        h('div', { class: 'row', style: 'justify-content:flex-end' },
-          button('Learn my lab', 'p', async () => {
-            await api('POST', '/api/settings', { notify: notifyIn.value });
-            if (!S.runtimes.some((r) => r.signed_in)) throw new Error('Connect ChatGPT or Claude first');
-            await api('POST', '/api/learn/start', {});
-            go('learn');
-          }))));
-    accountsInto(accounts, draw, () => models.refresh(true));
+  const connection = h('div', {role:'status'}, muted('Checking Proxmox…'));
+  const accounts = h('div');
+  const models = modelsEditor();
+  const start = h('div');
+  let online = false;
+  let review, reviewError;
+  const drawStart = () => {
+    if (reviewError) {
+      set(start, actions(h('span', {class:'err'}, reviewError), button('Retry review', 's', resume)));
+      return;
+    }
+    if (review?.conv_id) {
+      set(start, jump(review.running ? 'View progress' : 'Resume review', 'learn', 'btn p'));
+      return;
+    }
+    const hint = !review ? 'Checking for an existing review…' : !online ? 'Connect Proxmox to start.' :
+      !S.runtimes.some((r) => r.signed_in) ? 'Sign in with one AI account to start.' : '';
+    set(start, actions(button('Learn my lab', 'p', async () => {
+      await api('POST', '/api/learn/start', {});
+      go('learn');
+    }, {disabled: !!hint}), hint ? muted(hint) : null));
   };
-  draw();
+  const check = async (refresh) => {
+    online = false;
+    drawStart();
+    set(connection, muted('Checking Proxmox…'));
+    let lab;
+    try { lab = await api('GET', refresh ? '/api/lab?refresh=1' : '/api/lab'); }
+    catch (e) { lab = {errors:[e.message]}; }
+    const node = lab.nodes?.find((n) => n.status === 'online');
+    online = !!node && !lab.stale;
+    if (online) {
+      set(connection, actions(badge('Connected'), h('strong', {}, node.name)),
+        h('p', {}, (lab.guests || []).length + ' guests · ' + (lab.containers || []).length + ' Docker containers'),
+        lab.errors?.length ? h('div', {class:'note'}, 'Some inventory checks failed. ', lab.errors[0]) : null);
+    } else {
+      set(connection, h('div', {class:'note'}, lab.errors?.[0] || 'No fresh inventory from an online node.',
+        h('p', {}, 'In the Homie guest, run ', h('code', {}, 'su - homie -c "lab list"'), ' as root. Check SSH access from this guest to the node.'),
+        button('Retry connection', 's', () => check(true))));
+    }
+    drawStart();
+  };
+  const resume = async () => {
+    reviewError = '';
+    try { review = await api('GET', '/api/learn'); } catch (e) { reviewError = e.message; }
+    drawStart();
+  };
+  main.append(h('div', { class: 'setup stack' },
+    h('header', {}, h('p', { class: 'kicker' }, 'GET STARTED'), h('h1', { class: 'big' }, 'Connect your lab'),
+      h('p', {class:'mu'}, 'Start with the dashboards or connect an assistant to investigate problems and plan changes.')),
+    panel('1. Check Proxmox', connection,
+      actions(jump('Explore dashboards', 'proxmox', 'btn on'), muted('No AI account needed. Return in Settings → Lab.'))),
+    panel('2. Protect important services',
+      h('p', {}, 'Add guest, project or container names that should always require approval. Homie matches parts of names, ignoring case.'),
+      protectedEditor()),
+    panel('3. Connect an assistant',
+      h('p', {}, 'Optional. Choose ChatGPT for Codex or Claude for Claude Code. The provider processes your prompts and the lab data the assistant reads.'),
+      accounts, h('details', {}, h('summary', {}, 'Model preferences'), models)),
+    panel('4. Learn your lab',
+      h('p', {}, 'Homie inspects your lab in Read only mode and writes local notes. Review the inventory, conventions and suggested skills before finishing.'),
+      start, h('p', {class:'mu small'}, 'You can set up notifications and change the daily check in ', jump('Settings → Lab', 'settings/lab'), '.'))));
+  accountsInto(accounts, null, () => { models.refresh(true); drawStart(); });
+  check(false);
+  resume();
 }
 
 function protectedEditor() {
@@ -518,7 +559,7 @@ async function renderLearn(main) {
     if (editing || !page.isConnected) return;
     const running = L.running;
     learning = running;
-    const std = L.standards && L.standards.trim() && !/^#[^\n]*\n*$/.test(L.standards.trim()) ? L.standards : '';
+    const std = L.standards && !L.standards.includes('Not learned yet.') && L.standards.trim() && !/^#[^\n]*\n*$/.test(L.standards.trim()) ? L.standards : '';
     const stdCard = h('div', { class: 'card', style: 'flex:3 1 420px;min-width:0' },
       h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, 'How your lab is built'), h('span', { class: 'mu mono' }, 'standards.md')),
       std ? md(std) : h('p', { class: 'mu' }, running ? 'Homie is still studying your lab. This page fills in as it goes.' : 'Nothing yet.'),
@@ -550,10 +591,13 @@ async function renderLearn(main) {
       h('h1', { class: 'big', style: 'margin-bottom:6px' }, running ? 'Homie is studying your lab' : 'Review your lab'),
       h('p', { class: 'mu', style: 'margin:0 0 22px' }, running ? [h('span', { class: 'spin' }), ' Read-only so far: ' + L.steps + ' commands. ', L.conv_id ? h('a', { href: '#chat/' + L.conv_id }, 'Watch it work') : null] :
         L.conv_id ? 'Read-only review · ' + L.steps + ' commands. Finish the review to save the lab notes.' : 'Let Homie inspect the lab in read-only mode.'),
-      !L.conv_id ? h('div', { class: 'note' }, 'Learning hasn\'t started. ', button('Start learning', 's', async () => { await api('POST', '/api/learn/start', {}); draw(); })) : null,
+      !L.conv_id ? h('div', { class: 'note' }, 'Learning hasn\'t started. ', jump('Continue setup', 'setup', 'btn s')) : null,
+      L.inventory && !L.inventory.includes('Not collected yet.') ? h('details', {class:'card review-inventory'}, h('summary', {}, 'Guest and stack inventory'), md(L.inventory)) : null,
       h('div', { style: 'display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start' }, stdCard,
         h('div', { style: 'flex:2 1 300px;min-width:0;display:flex;flex-direction:column;gap:16px' }, skillsCard, qCard)),
       h('div', { class: 'row', style: 'justify-content:flex-end;margin-top:20px' },
+        !S.state.learn_done && !running && L.conv_id && S.state.daily_check !== 'off' ?
+          muted('Finishing enables the daily AI check at ' + S.state.daily_check + ' (guest time). Change it in Settings → Lab.') : null,
         jump(S.state.learn_done ? 'Back to Docker' : 'Review later','docker','btn ghost'),
         L.conv_id && !running && button(S.state.learn_done?'Save review':'Finish review','p',finishReview)));
   };
@@ -575,19 +619,22 @@ async function confirmRun(action, after) {
   try { plan = await api('POST', '/api/lab/plan', action); } catch (e) { toast(e.message); return; }
   sheet((box, close) => {
     const out = h('div');
+    const runtimeOnly = plan.update?.runtime_only;
+    const check = plan.update && !plan.blocked?.length ? h('input', { type: 'checkbox' }) : null;
     if (plan.protected) box.classList.add('prot');
     const run = async () => {
       let res;
-      try { res = await api('POST', '/api/lab/run', { ...action, token: plan.token }); }
+      try { res = await api('POST', '/api/lab/run', { ...action, token: plan.token, accept_runtime_only: !!(runtimeOnly && check?.checked) }); }
       catch (e) {
         set(out, h('div',{class:'err'},e.message));
         set(acts,button('Close','',close));
         return;
       }
-      set(out, h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('span', { class: res.ok ? 'pill' : 'pill r' }, res.ok ? 'Done' : 'Failed (exit ' + res.exit + ')')),
+      const result = runtimeOnly ? 'Container stable' : 'Done';
+      set(out, h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('span', { class: res.ok ? (runtimeOnly ? 'pill a' : 'pill') : 'pill r' }, res.ok ? result : 'Failed (exit ' + res.exit + ')')),
         res.output ? h('pre', { class: 'term mono', style: 'font-size:12px' }, res.output) : null);
       set(acts, h('button', { class: 'btn', type: 'button', onclick: () => { close(); if (after && (res.ok || plan.update)) after(); } }, 'Close'));
-      if (!plan.read_only) toast(plan.title + (res.ok ? ': done' : ': failed'));
+      if (!plan.read_only) toast(runtimeOnly && res.ok ? 'Container stable. Check the application now.' : plan.title + (res.ok ? ': done' : ': failed'));
     };
     const acts = h('div', { class: 'row', style: 'justify-content:flex-end;margin-top:14px' });
     set(box, h('div', { class: 'row', style: 'margin-bottom:8px' }, plan.protected ? h('span', { class: 'pill r' }, 'Protected') : null, h('h2', { style: 'margin:0' }, plan.title)),
@@ -606,12 +653,12 @@ async function confirmRun(action, after) {
     if (plan.read_only) { acts.append(h('button', { class: 'btn', type: 'button', onclick: close }, 'Close')); run().catch((e) => set(out, h('div', { class: 'err' }, e.message))); return; }
     const approve = button(plan.protected ? 'Do it anyway' : plan.title, plan.protected ? 'd' : 'p', run);
     if (plan.update) {
-      const check = h('input', { type: 'checkbox' });
       approve.disabled = true;
       check.onchange = () => { approve.disabled = !check.checked; };
       box.insertBefore(h('label', { class: 'row update-ack' }, check, h('span', { class: 'small' },
         plan.update.mounts?.length ? 'These directories are dedicated to this service. I have covered external data and reviewed manual recovery.'
-          : 'This service is stateless and safe to roll back, including any external dependencies.')), acts);
+          : 'This service is stateless and safe to roll back, including any external dependencies.',
+        runtimeOnly ? ' I’ll check that the application works after the update.' : '')), acts);
     }
     acts.append(h('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel'), approve);
   });
@@ -656,7 +703,7 @@ async function pageSettings(main, groupName) {
           button('Save', 'p', async () => { S.state = await api('POST', '/api/settings', { notify: notifyIn.value }); toast('Saved'); }),
           button('Send a test', '', async () => { if (!notifyIn.value || notifyIn.value !== S.state.notify) throw new Error('Save the destination before testing.'); await api('POST', '/api/settings/test-notify', {}); toast('Sent'); }))),
       h('section', { class: 'card', 'data-group':'Lab' }, h('h2', {}, 'Daily lab check'),
-        !st.learn_done ? h('p', {class:'note'}, 'Scheduled checks are paused. ', h('a',{href:'#learn'}, 'Finish lab review')) : null,
+        !st.learn_done ? h('p', {class:'note'}, 'Daily AI checks are paused until you finish the lab review. ', h('a',{href:'#setup'}, 'Continue setup')) : null,
         h('p', { class: 'mu small', style: 'margin-top:-4px' }, 'Homie checks the lab in read-only mode at this time. Type off to disable the schedule.'),
         h('div', { class: 'row' }, checkIn, button('Save', 'p', async () => { S.state = await api('POST', '/api/settings', { daily_check: checkIn.value.trim() }); toast('Saved'); }),
           button('Run it now', '', async () => { const c = await api('POST', '/api/check/run', {}); location.hash = 'chat/' + c.id; }))),

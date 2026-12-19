@@ -49,6 +49,7 @@ func (s *Server) learnState(w http.ResponseWriter, r *http.Request) {
 		return string(b)
 	}
 	out["standards"] = read("standards.md")
+	out["inventory"] = read("inventory.md")
 	out["questions"] = read("questions.md")
 	out["drafts"] = s.skills(".agents/skill-drafts", false)
 	out["skills"] = s.skills(".agents/skills", true)

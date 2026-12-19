@@ -77,6 +77,7 @@ def deploy(p):
 
 def deploy_locked(p, files):
     service, cid = p['service'], p['container']
+    runtime_only = p.get('runtime_only') is True
     compose = ['docker', 'compose', '-p', p['project']]
     for path in files:
         compose.extend(['-f', str(path)])
@@ -98,12 +99,24 @@ def deploy_locked(p, files):
     def model():
         return json.loads(run(*compose, 'config', '--format', 'json'))
 
+    def ready(item, original=False):
+        state = item['State']
+        if (not state['Running'] or state.get('Paused') or state.get('Restarting')
+                or state.get('Status') != 'running'):
+            return False
+        test = (item['Config'].get('Healthcheck') or {}).get('Test')
+        if 'Health' not in state and (not test or test == ['NONE']):
+            return runtime_only
+        # A replacement may add a probe. Never ignore a configured check,
+        # even if the previous container had none.
+        return not (original and runtime_only) and (state.get('Health') or {}).get('Status') == 'healthy'
+
     def running():
         require(run(*compose, 'ps', '-aq', service).split() == [cid], 'Service membership changed')
         item = inspect('container', cid)
         labels = item['Config']['Labels']
         require(item['Image'] == p['old_id'] and item['Config']['Image'] == p['from']
-                and item['State']['Health']['Status'] == 'healthy'
+                and ready(item, original=True)
                 and labels['com.docker.compose.service'] == service
                 and labels['com.docker.compose.project'] == p['project'], 'Running service changed')
         require(run(*compose, 'config', '--hash', service).split() ==
@@ -114,12 +127,14 @@ def deploy_locked(p, files):
         run(*compose, 'up', '-d', '--no-deps', '--no-build', '--pull', 'never',
             '--wait', '--wait-timeout', '90', service)
         new_id = run(*compose, 'ps', '-q', service).strip()
-        for _ in range(2):
+        require(len(new_id.split()) == 1, 'Expected one running container')
+        started_at = None
+        for _ in range(10 if runtime_only else 2):
             time.sleep(3)
             item = inspect('container', new_id)
-            require(item['Image'] == image and item['State']['Running']
-                    and item['State']['Health']['Status'] == 'healthy'
-                    and item['RestartCount'] == 0, 'Image or health verification failed')
+            started_at = started_at or item['State']['StartedAt']
+            require(item['Image'] == image and ready(item) and item['RestartCount'] == 0
+                    and item['State']['StartedAt'] == started_at, 'Image or health verification failed')
 
     unchanged()
     old = running()
@@ -220,7 +235,10 @@ def deploy_locked(p, files):
         require(inspect('image', p['to'])['Id'] == image['Id'], 'Target moved')
         started = True
         apply(image['Id'])
-        print('Verified exact image and healthy service.')
+        if runtime_only:
+            print('Verified exact image and stable container for 30 seconds. Check the application manually.')
+        else:
+            print('Verified exact image and healthy service.')
     except Exception:
         if started and mounts:
             print('Data may have migrated. Manual recovery required.', flush=True)

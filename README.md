@@ -1,65 +1,77 @@
 # Homie
 
-An AI admin for a Proxmox home lab. You chat with it in a browser like you would with Claude or
-ChatGPT on the desktop, and it works on the lab for real: it reads the node and guests, runs Docker
-stacks, and checks the permission mode you choose before changes. Each conversation runs on Codex (ChatGPT plan) or
-Claude Code (Claude plan), your pick.
+**Homie is a self-hosted dashboard and optional AI assistant for a Proxmox home lab.** Open it in a browser to see your VMs, Linux containers (LXCs) and Docker services together. When something breaks, inspect metrics and logs yourself or ask Homie to investigate.
 
-[Releases](https://github.com/xtinct101/homie/releases) · [Update guide](docs/homie-updates.md)
+[Install Homie](#install-homie) · [First sign-in](#first-sign-in) · [Setup help](docs/setup.md) · [Update an existing installation](docs/homie-updates.md)
 
-## Install
+## What can I do with it?
 
-Replace the example SSH destination and guest below with your own. The installer needs Go on your Mac and sudo on the Proxmox node.
+| I want to… | Where to start |
+| --- | --- |
+| Find out why a VM is slow | **Proxmox** shows guest history, node load, storage usage and backup ages. Open a guest for snapshot and power controls. |
+| Check a service that keeps restarting | **Docker** groups Compose stacks by host. Inspect a container’s logs, ports and memory, or review its Compose file before editing. |
+| See what changed overnight | **Alerts** shows incidents and recoveries. Connect an assistant for a daily lab check and configure optional phone notifications. |
+| Review pending image updates | **Docker → Updates** compares running images with registries. Review the proposed image, backup requirements and rollback plan, or defer the update. |
+| Ask for help in plain language | **Agent** can investigate across guests, explain its evidence and propose changes. You choose the permission mode for each conversation. |
+
+Monitoring and manual controls work without an AI account. For chat, lab discovery notes and daily AI checks, connect ChatGPT through Codex or Claude through Claude Code. You can use either or both.
+
+## Before you install
+
+- **Host** — An x86-64 Proxmox VE node with a root shell, `sudo`, `curl` and outbound internet access. Run the commands on the node itself, for example in **Proxmox → your node → Shell**.
+- **Resources** — The default installation creates one unprivileged Debian LXC named `homie` with 2 CPU cores, 4 GiB of RAM and a 16 GiB disk. You need storage for a container root disk and a Debian template.
+- **Network** — The guest needs IPv4 DHCP on `vmbr0`, DNS, internet access for packages and SSH access back to the node. Your browser must reach the guest over HTTPS on port `8443`. [Different bridge, storage or existing guest?](docs/setup.md#installation-options)
+- **Guests** — Homie reaches LXCs through Proxmox. Commands inside VMs require the QEMU Guest Agent. Docker controls use the Docker installation in each managed guest. You do not need Docker on the Proxmox node.
+
+> **Treat Homie like an admin console.** The installer creates a node account with powerful guest-management privileges. Keep the UI on a trusted LAN or VPN, and keep the setup link private. Review [what the installer changes](docs/setup.md#access-and-data) before running it.
+
+## Install Homie
+
+For a **new installation**, run the following in a root shell on your Proxmox node. This downloads the [latest stable installer](https://github.com/xtinct101/homie/releases/latest). You don’t need a Mac, Go, Git or a GitHub token.
 
 ```sh
-./deploy-from-mac.sh admin@pve.example.org --into ops
+mkdir -p /root/homie-setup && cd /root/homie-setup &&
+curl -fL https://github.com/xtinct101/homie/releases/latest/download/homie-install-linux-amd64.tar.gz -o homie-install.tar.gz &&
+tar -xzf homie-install.tar.gz &&
+cd homie-install-linux-amd64 &&
+sha256sum -c SHA256SUMS &&
+bash install.sh
 ```
 
-Or on the node itself, in a copy of this repo: `sudo bash install.sh --into ops` (it builds Homie
-if Go is installed there).
+The checksums catch damaged downloads. For independent inspection, review [the installer](install.sh) and [guest setup](guest-setup.sh) before running the last command.
 
-It installs Homie into the `ops` LXC (or a new `homie` LXC without `--into`), sets up a node user
-`homie-agent` whose sudo covers only `pct`, `qm`, `pvesh`, `pvesm` and `journalctl`, starts native monitoring,
-and prints a setup link. Nothing is installed on other guests.
-For routine upgrades, open **Settings → Updates → Homie**. The release checker notifies you and offers a manual update bundle. See [private repository access, updating and publishing releases](docs/homie-updates.md). Use the full installer for initial setup or provisioning changes.
+The installer prints the new guest ID, a private setup link and a certificate fingerprint. Look for **OK: Homie can see your guests.** If the name `homie` is taken, the installer stops so you can [choose a different name or explicitly select a guest](docs/setup.md#installation-options).
 
-Use `--protect NAME` for each critical workload during installation. Verify protected names in Settings before enabling maintenance.
+Already running Homie? Use **Settings → Updates → Homie** and the [manual update guide](docs/homie-updates.md). The versioned update archive serves a different purpose from the installer above.
 
-Options: `--into ID|name`, `--port 8443`, `--memory MB`, `--protect NAME`, and for a new
-LXC `--vmid`, `--storage`, `--bridge`, `--node-ip`.
+## First sign-in
 
-## First run
+1. **Create your admin password.** Open the private link from the installer. Verify the address and compare the self-signed certificate’s SHA-256 fingerprint with the terminal output. Choose a unique password.
+2. **Check Proxmox.** Match the node and guest count against your Proxmox inventory. Select **Explore dashboards** to start monitoring immediately. You can return through **Settings → Lab → Continue setup**.
+3. **Protect important services.** Add names of guests, projects or containers that should always prompt for approval. Partial names match too. You can edit these in **Settings → Access**.
+4. **Connect an assistant if you want one.** Choose **Sign in with ChatGPT** or **Sign in with Claude** and follow the prompts. The selected provider processes prompts and lab information the assistant reads. You can leave the model preferences at their defaults.
+5. **Select Learn my lab.** Homie inspects your lab in Read only mode and writes local notes. Review its inventory, correct the conventions, and save or skip suggested skills. **Finish review** enables the daily AI check, scheduled for 08:00 in the Homie guest’s time zone by default. Change or disable it in **Settings → Lab**.
 
-Open the link, set a password, sign in to ChatGPT and/or Claude, then let Homie study the lab
-(read-only). You review the standards and skills it wrote before it saves them.
+### Try a first investigation
 
-## How it's put together
+Open **Proxmox** and choose a guest. In the message box select **Read only** and ask:
 
-| Piece | Where | What |
+> Which guests need attention today? Check disk usage, recent backups and restarting containers. Tell me what you couldn’t verify.
+
+Check the commands and results in the conversation. New installs start chats in **Ask before changes** mode. **Auto** and **Full access** allow more actions without confirmation. These modes govern the assistant. Dashboard actions and scheduled Docker maintenance have separate controls.
+
+## Keeping Homie and your services up to date
+
+| | What happens automatically | What you control |
 | --- | --- | --- |
-| Web app | `homie serve` (systemd `homie`), data in `/var/lib/homie` | Chat, Proxmox, Docker, Alerts, Settings |
-| `lab` | `/usr/local/bin/lab` | How the agent reaches the lab. `lab ro` runs checked read-only commands, `lab run`/`sh`/`put` make changes under the selected mode, `lab monitor` reads capabilities, image updates, incidents and metric history |
-| Lab notes | `/srv/homie/lab` (git) | `AGENTS.md`, `standards.md`, `inventory.md`, `questions.md`, `notes/`, skills in `.agents/skills` |
-| Monitoring | `/var/lib/homie/monitor` | Seven days of local metrics, active incidents and the last 100 recoveries |
+| **Homie** | Checks public GitHub releases every six hours. | Review the release and run the [manual updater](docs/homie-updates.md). Homie never installs itself. |
+| **Docker services** | Scans running images every six hours by default. | Deployment starts in manual mode. You can [enroll individual services](docs/monitoring.md#automatic-maintenance) in scheduled maintenance. |
 
-## Console
+For a manual update without a Docker health check, Homie verifies the image and watches for crashes or restarts for 30 seconds. Test the application afterward. A failing health check still blocks deployment.
 
-Docker opens first. Use the resource tree to switch hosts, guests and containers. On smaller screens, use the dashboard lists. The message box stays at the bottom of each signed-in page. Send a message or select **Agent** to open chat on the right. On phones, the conversation fills the workspace.
+## Next steps
 
-Use **+** in the message box for suggested questions. Pick permissions, model and effort beside it. The microphone dictates one phrase and the waveform starts continuous dictation on supported browsers. Your browser may process audio online. You can review or edit the text before sending.
-
-Open **Agent** for **Chat history** and **New conversation**. Drafts stay in the tab while navigating. The **•••** menu includes **Collapse all**, which hides prompts, commands and other activity while keeping Homie’s replies visible. Expand individual steps to inspect commands and output. **Ask Homie** prepares a read-only draft with a removable history reference when a metric is available.
-
-## Native dashboards
-
-- **Proxmox** shows nodes, storage, backup ages, LXCs and VMs. Select a guest for trends, power controls, snapshots and its Docker workloads.
-- **Docker** groups existing Compose projects by host. Open a stack to view or edit a source file, start, stop, restart, or deploy saved changes. Open a container for metrics, ports, logs and individual controls.
-- **Docker → Updates** checks running images every six hours by default and lists digest changes, comparable versions and missing checks. Review, defer or skip each candidate. See [deployment and recovery requirements](docs/monitoring.md#docker-updates) before applying an update.
-- **Settings → Updates** separates Homie releases from container maintenance. Containers default to manual deployment. Enroll stateless services for [scheduled maintenance](docs/monitoring.md#automatic-maintenance). Rules allow patches. AI managed also allows minor releases after a clean daily review.
-- **Alerts** combines monitoring, the image update summary and daily checks. Acknowledge a problem without removing its history. Ask Homie opens a read-only draft for review.
-
-Homie no longer installs or contacts Pulse. Existing Pulse deployments, credentials and volumes remain in place on upgrades. Native history begins at first startup. See [collection, edit safety and upgrade notes](docs/monitoring.md).
-
-Forgot the password: the installer prints the command that resets it and gives you a new setup link.
-
-Tests: `go test ./... && python3 -m unittest tests/test_lab.py`
+- [Setup options, troubleshooting and password recovery](docs/setup.md)
+- [Using the dashboard, permission modes and local data](docs/setup.md#using-the-console)
+- [Monitoring, backups and container update safety](docs/monitoring.md)
+- [Releases](https://github.com/xtinct101/homie/releases) · [MIT license](LICENSE)

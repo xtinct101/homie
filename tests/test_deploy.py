@@ -30,6 +30,8 @@ class Deployment(unittest.TestCase):
         self.mounts = []
         self.fail = False
         self.fail_backup = False
+        self.no_probe = set()
+        self.restarts = 0
         for patch in (mock.patch.object(deploy, 'run', self.run_command),
                       mock.patch.object(deploy.time, 'sleep'),
                       mock.patch.object(deploy, 'BACKUPS', self.backups)):
@@ -70,13 +72,17 @@ class Deployment(unittest.TestCase):
         if cmd[1] == 'container':
             image = 'before' if cmd[-1] == 'original' else self.current
             healthy = not (self.fail and image == 'after')
-            return json.dumps([dict(Image=image, Mounts=self.mounts, RestartCount=0,
+            item = dict(Image=image, Mounts=self.mounts, RestartCount=self.restarts if image == 'after' else 0,
                                     Config=dict(Image='app:1.0', Labels={
                                         'com.docker.compose.service': 'app',
                                         'com.docker.compose.project': 'media',
                                         'com.docker.compose.config-hash': 'hash'}),
                                     State=dict(ExitCode=0, Running=(cmd[-1] != 'original' or ('docker', 'stop', '-t', '60', 'original') not in self.events),
-                                               Health=dict(Status='healthy' if healthy else 'unhealthy')))])
+                                               Status='running', StartedAt='start',
+                                               Health=dict(Status='healthy' if healthy else 'unhealthy')))
+            if image in self.no_probe:
+                del item['State']['Health']
+            return json.dumps([item])
         if cmd[1] in ('pull', 'ps', 'stop', 'start'):
             return ''
         raise AssertionError(cmd)
@@ -87,6 +93,46 @@ class Deployment(unittest.TestCase):
         self.assertEqual(self.file.read_text(), self.original.replace('1.0', '1.1'))
         self.assertEqual(next(self.backups.glob('*/compose-0.yml')).read_text(), self.original)
         self.assertEqual(self.tags['homie-rollback:original'], 'before')
+
+    def test_runtime_only_requires_explicit_plan_and_observation(self):
+        self.no_probe = {'before', 'after'}
+        with self.assertRaisesRegex(deploy.Refused, 'Running service changed'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('pull' in cmd for cmd in self.events))
+        self.plan['runtime_only'] = True
+        with mock.patch('builtins.print') as output:
+            deploy.deploy(self.plan)
+        self.assertEqual(deploy.time.sleep.call_args_list, [mock.call(3)] * 10)
+        self.assertIn('stable container', output.call_args.args[0])
+        self.assertNotIn('healthy', output.call_args.args[0])
+
+    def test_check_appears_after_review(self):
+        self.plan['runtime_only'] = True
+        with self.assertRaisesRegex(deploy.Refused, 'Running service changed'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('pull' in cmd for cmd in self.events))
+
+    def test_runtime_only_restart_rolls_back(self):
+        self.plan['runtime_only'] = True
+        self.no_probe = {'before', 'after'}
+        self.restarts = 1
+        with self.assertRaisesRegex(deploy.Refused, 'verification failed'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'before')
+
+    def test_runtime_only_still_checks_new_probe(self):
+        self.plan['runtime_only'] = True
+        self.no_probe = {'before'}
+        self.fail = True
+        with self.assertRaisesRegex(deploy.Refused, 'verification failed'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'before')
+
+    def test_cannot_lose_health_check(self):
+        self.no_probe = {'after'}
+        with self.assertRaisesRegex(deploy.Refused, 'verification failed'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'before')
 
     def test_same_tag_failure_restores_exact_id(self):
         self.plan['to'] = self.plan['from']

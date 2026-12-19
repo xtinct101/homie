@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Homie: install on this Proxmox node.
 #
-# Run on the node as root (sudo bash install.sh --into ops). It:
-#   1. uses an existing LXC (--into, by ID or name) or creates an unprivileged Debian LXC,
+# Run as root on the Proxmox node. Use bash install.sh for a new LXC.
+# Use bash install.sh --into ID only to provision a specific existing guest.
+#   1. creates an unprivileged Debian LXC or uses the guest you specified,
 #   2. creates the node user homie-agent, with sudo only for pct, qm, pvesh, pvesm, journalctl,
 #   3. installs Homie's web app, Codex, Claude Code, the lab command and the lab notes in the LXC,
 #   4. gives the LXC an SSH key for homie-agent@node with the node's host key pinned,
 #   5. prints the setup link.
-# Nothing is installed in any other guest. Re-running it updates Homie and keeps its data.
+# For a routine upgrade, use the update bundle and bash update.sh instead.
 #
 # Options (all optional):
-#   --into N         install into this existing LXC (ID or name, e.g. ops) instead of creating one;
+#   --into N         install into this existing LXC (ID or name) instead of creating one;
 #                    leaves its sshd settings and Docker alone
 #   --port N         Homie's HTTPS port in the LXC (default 8443)
 #   --memory MB      RAM for the LXC (default 4096; with --into, raised to this if lower)
@@ -39,7 +40,7 @@ while [ $# -gt 0 ]; do
     --hostname) NAME="$2"; shift 2 ;;
     --node-ip) NODE_IP="$2"; shift 2 ;;
     --protect) PROTECT+=("$2"); shift 2 ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -/ { /^#/p; }' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -50,6 +51,9 @@ die() { printf 'homie: %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash $0"
 command -v pct >/dev/null || die "this isn't a Proxmox node (pct not found)"
+command -v visudo >/dev/null && command -v sudo >/dev/null || die "Install sudo on the Proxmox node first (apt install sudo)."
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || die "Use a TCP port from 1 to 65535."
+[[ -z "$INTO" || -z "$VMID" ]] || die "Choose --into for an existing LXC or --vmid for a new one."
 for f in guest-setup.sh bin/lab config/claude-settings.json config/codex-config.toml config/codex-homie.rules lab-template/AGENTS.md; do
   [ -e "$HERE/$f" ] || die "missing $HERE/$f; copy the whole Homie folder"
 done
@@ -68,8 +72,8 @@ MANAGE_SSHD=1
 if [ -n "$INTO" ]; then
   VMID="$INTO"
   if ! [[ "$INTO" =~ ^[0-9]+$ ]]; then
-    VMID="$(pct list | awk -v n="$INTO" 'NR>1 && $NF==n {print $1; exit}')"
-    [ -n "$VMID" ] || die "no LXC named $INTO on this node"
+    VMID="$(pct list | awk -v n="$INTO" 'NR>1 && $NF==n {print $1}')"
+    [[ $VMID =~ ^[0-9]+$ ]] || die "Expected one LXC named $INTO. Specify its numeric ID with --into."
   fi
   pct config "$VMID" >/dev/null 2>&1 || die "no LXC $VMID on this node"
   NAME="$(pct config "$VMID" | awk '/^hostname:/{print $2}')"
@@ -80,10 +84,8 @@ if [ -n "$INTO" ]; then
     echo "Raising its memory from ${have} MB to ${MEMORY} MB"
     pct set "$VMID" --memory "$MEMORY"
   fi
-elif [ -n "$existing" ] && [ -z "$VMID" ]; then
-  VMID="$existing"
-  say "Reusing LXC $VMID ($NAME)"
 else
+  [ -z "$existing" ] || die "LXC $existing already uses '$NAME'. Choose a new --hostname or explicitly select --into $existing to provision it."
   [ -n "$VMID" ] || VMID="$(pvesh get /cluster/nextid)"
   if [ -z "$STORAGE" ]; then
     if pvesm status --content rootdir 2>/dev/null | awk 'NR>1{print $1}' | grep -qx local-lvm; then
@@ -99,8 +101,7 @@ else
   TSTORE="$(pvesm status --content vztmpl | awk 'NR>1 && $3=="active"{print $1; exit}')"
   [ -n "$TSTORE" ] || die "no storage holds templates (vztmpl)"
   pveam update >/dev/null || true
-  TMPL="$(pveam available --section system | awk '{print $2}' | grep -E '^debian-13-standard' | sort -V | tail -1)"
-  [ -n "$TMPL" ] || TMPL="$(pveam available --section system | awk '{print $2}' | grep -E '^debian-12-standard' | sort -V | tail -1)"
+  TMPL="$(pveam available --section system | awk '$2 ~ /^debian-(12|13)-standard/ {print $2}' | sort -V | tail -1)"
   [ -n "$TMPL" ] || die "no Debian template available from pveam"
   if ! pveam list "$TSTORE" | grep -q "$TMPL"; then
     pveam download "$TSTORE" "$TMPL"
@@ -126,6 +127,7 @@ for _ in $(seq 1 60); do
   sleep 2
 done
 [ -n "$CT_IP" ] || die "the LXC got no IPv4 address on $BRIDGE (is DHCP available?)"
+pct exec "$VMID" -- getent hosts deb.debian.org >/dev/null || die "LXC $VMID has an address but cannot resolve deb.debian.org. Check guest DNS, then retry with --into $VMID."
 echo "LXC address: $CT_IP"
 
 if [ -z "$NODE_IP" ]; then
@@ -212,7 +214,7 @@ for _ in $(seq 1 15); do
 done
 if [ -n "$CODE" ]; then
   LINK="$URL/setup?code=$CODE"
-  OPEN="Open this on any device on your network to set your password (setup code $CODE):"
+  OPEN="Open this private link on your trusted network to set the admin password. Keep the link and setup code $CODE private."
 elif [ -n "$HASPW" ]; then
   LINK="$URL"
   OPEN="Homie already has a password. Open:"
@@ -226,7 +228,9 @@ cat <<EOF
 Homie is ready on $NAME ($VMID). $OPEN
   $LINK
 
-Your browser will warn about the certificate the first time; it's Homie's own.
+Homie uses a self-signed certificate. Check the address and compare its SHA-256 fingerprint before trusting it.
+Verify the Proxmox inventory in Homie. You can browse dashboards before connecting an AI account.
 Forgot the password later? On the node: sudo pct exec $VMID -- sh -c "su -s /bin/sh homie -c 'homie reset-password -url https://$CT_IP:$PORT' && systemctl restart homie"
 In a terminal instead: $LOGIN, then homie-codex or homie-claude.
 EOF
+pct exec "$VMID" -- openssl x509 -in /var/lib/homie/tls.crt -noout -fingerprint -sha256

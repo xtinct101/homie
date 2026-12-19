@@ -459,7 +459,9 @@ function imageUpdates(lab, cs, matches, refresh, scanControl) {
         h('div', {}, u.tag, h('div', {}, short(u.digest)), u.first_seen ? muted('Seen ' + ago(u.first_seen)) : null),
         h('div', {}, badge(u.change, major ? 'r' : 'a'),
           h('div', {}, muted(auto.paused?.[x.workload] ? 'Automation paused' :
-            x.manual === 'Passing health check required' ? 'Health check required' : x.manual || major || (mode === 'rules' && u.change !== 'Patch') || u.change === 'Digest changed' ? 'Manual review' :
+            !blocked && (!c.health || c.health === 'none') ? 'Manual only · no health check' :
+            !blocked && c.health !== 'healthy' ? 'Waiting for healthy status' :
+            x.manual || major || (mode === 'rules' && u.change !== 'Patch') || u.change === 'Digest changed' ? 'Manual review' :
             mode === 'ai' ? 'AI managed' : mode === 'rules' ? 'Patch rule' : 'Manual')),
           recommendation ? h('div', {}, h('strong', {}, vote.decision.replaceAll('_', ' ')), ' · ', vote.reason, ' ',
             vote.source ? h('a', { href: vote.source, target: '_blank', rel: 'noopener noreferrer', class: 'resource' }, 'Evidence') : null) : null,
@@ -575,6 +577,9 @@ function updateReviewDetails(plan) {
   const d = plan.update;
   const mounts = d.mounts || [];
   return h('div', { class: 'review-update' },
+    d.runtime_only && !plan.blocked?.length ? h('div', {class:'note'},
+      h('strong', {}, 'No Docker health check'),
+      h('div', {}, 'Homie will verify the image and watch for stops or restarts for 30 seconds. A running container can still be unable to serve requests. Automatic updates stay off for this service.')) : null,
     mounts.length ? h('section', {}, h('h3', {}, 'Writable data'),
       mounts.map((m) => h('div', { class: 'spread' },
         h('code', {}, m.destination), badge(m.supported ? 'Archive before update' : 'Backup plan needed', m.supported ? 'g' : 'a'))),

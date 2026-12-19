@@ -389,6 +389,8 @@ func (v *View) scanImages(parent context.Context) (result error) {
 					switch {
 					case im.Writable:
 						x.Manual = "Writable data"
+					case c.Health == "" || c.Health == "none":
+						x.Manual = "No Docker health check"
 					case c.Health != "healthy":
 						x.Manual = "Passing health check required"
 					case !registry.Versioned(ref.Tag):
