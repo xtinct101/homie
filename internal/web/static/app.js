@@ -35,12 +35,17 @@ function svgEl(tag, attrs) {
 }
 
 async function api(method, path, body) {
+  const session = S.me;
   const opt = { method, headers: { 'X-Homie': '1' }, credentials: 'same-origin' };
   if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers['Content-Type'] = 'application/json'; }
   const res = await fetch(path, opt);
   let data = null;
   try { data = await res.json(); } catch (e) { /* empty */ }
-  if (res.status === 401 && path !== '/api/login') { S.me = null; boot(); throw new Error('Sign in first'); }
+  if (res.status === 401 && path !== '/api/login') {
+    // A late dashboard response must not replace the sign-in form or a newer session.
+    if (session?.authed && S.me === session) { S.me = null; boot(); }
+    throw new Error('Sign in first');
+  }
   if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
   return data;
 }
@@ -350,8 +355,11 @@ async function renderSetup(main) {
     const node = lab.nodes?.find((n) => n.status === 'online');
     online = !!node && !lab.stale;
     if (online) {
+      const guests = lab.guests?.length || 0;
+      const containers = lab.containers?.length || 0;
       set(connection, actions(badge('Connected'), h('strong', {}, node.name)),
-        h('p', {}, (lab.guests || []).length + ' guests · ' + (lab.containers || []).length + ' Docker containers'),
+        h('p', {}, guests + (guests === 1 ? ' guest' : ' guests') + ' · ' +
+          containers + (containers === 1 ? ' Docker container' : ' Docker containers')),
         lab.errors?.length ? h('div', {class:'note'}, 'Some inventory checks failed. ', lab.errors[0]) : null);
     } else {
       set(connection, h('div', {class:'note'}, lab.errors?.[0] || 'No fresh inventory from an online node.',
