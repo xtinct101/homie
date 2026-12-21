@@ -16,7 +16,9 @@ Run these examples as root on the Proxmox node from the extracted `homie-install
 | Protect critical workloads during initial setup | `bash install.sh --protect database --protect gateway` |
 | Explicitly provision an existing Debian LXC | `bash install.sh --into 250` |
 
-The installer prefers a Debian 13 template and can use Debian 12. New guests use DHCP on `eth0`. The node address must be reachable from inside the guest. A DHCP reservation keeps the dashboard URL stable. The installer configures one SSH destination on one Proxmox node. In a cluster, verify guest access on the selected node before relying on a cluster-wide inventory.
+The installer prefers Debian 13 when the node's `pve-container` package supports its point releases. Otherwise it looks for Debian 12. If no compatible template is available, it stops before creating a guest. Older installers through v0.1.4 always prefer Debian 13 when available.
+
+New guests use DHCP on `eth0`. The node address must be reachable from inside the guest. A DHCP reservation keeps the dashboard URL stable. The installer configures one SSH destination on one Proxmox node. In a cluster, verify guest access on the selected node before relying on a cluster-wide inventory.
 
 ### Using an existing LXC
 
@@ -57,11 +59,20 @@ Expect a running guest, an active service, the installed version and a list of g
 | --- | --- |
 | Installer cannot find `pct` or `visudo` | Use the Proxmox node’s root shell. Install the `sudo` package there if missing. |
 | No template or disk storage | Check `pvesm status --content vztmpl`, `pvesm status --content rootdir` and `pveam available --section system`. |
+| `unsupported debian version '13.x'` during guest creation | Check the node's [Debian template compatibility](#debian-template-compatibility) before retrying. |
 | No guest address or package downloads fail | Check the bridge, DHCP, DNS and internet access from the guest. If creation already succeeded, inspect the ID before retrying with `--into`. |
 | Dashboard does not open | Check the IP with `pct exec "$VMID" -- ip -4 addr show eth0`, browser access to the chosen HTTPS port, and `pct exec "$VMID" -- journalctl -u homie -n 40 --no-pager`. Logs may include the private setup link. |
 | Proxmox connection fails | Run the `lab list` check above. Verify the node address and SSH reachability. Check whether SSH access rules allow `homie-agent`, then select **Retry connection**. |
 | Docker services are missing | Confirm the guest is running, Docker is installed and the guest command path works. Compose controls need the Docker Compose plugin and accessible project files. |
+| Installer cannot run Codex or Claude Code | Check the affected tool from the node with `pct exec "$VMID" -- su - homie -c 'codex --version; claude --version'`. The dashboards work independently of AI sign-in. |
+| The subscription or available models look outdated | In **Settings → AI**, select **Refresh plan and models** next to the connected account. Check the account email. Homie lists models the provider currently reports. |
 | Learn my lab is unavailable | Check the live Proxmox connection and sign in to one AI account. If learning already ran, select **Resume review**. |
+
+### Debian template compatibility
+
+On the Proxmox node, run `pveversion -v | grep pve-container` and `pct list`. Proxmox added support for Debian 13 point releases in [pve-container 5.3.1 for VE 8](https://forum.proxmox.com/threads/proxmox-8-4-12-and-debian-13-1-lxc-containers.171432/) and [6.0.10 for VE 9](https://github.com/proxmox/pve-container/blob/master/debian/changelog). If the package is older, use the node's normal update process or use a Debian 12 template.
+
+If the failed guest ID or name still appears, inspect it with `pct config <ID>` before taking further action. Do not delete it or point `--into` at it based on the error alone. Once you confirm no guest remains from the failed attempt and the template is supported, rerun `bash install.sh` from the extracted directory.
 
 ### Lost setup link or password
 

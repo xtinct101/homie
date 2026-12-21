@@ -6,17 +6,19 @@ set -euo pipefail
 : "${NODE_IP:?}" "${NODE_NAME:?}" "${AGENT_USER:?}" "${PROTECTED:=[]}" "${MANAGE_SSHD:=1}" "${HOMIE_PORT:=8443}" "${CT_IP:=}"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LAB=/srv/homie/lab
+SERVICE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The template may request en_US.UTF-8 before locales has generated it.
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive
 
 echo "-- packages"
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl git jq python3 openssh-client openssl nodejs npm less vim-tiny locales bubblewrap bsdutils >/dev/null
-sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen >/dev/null 2>&1 || true
+sed -i 's/^# *en_US\.UTF-8 /en_US.UTF-8 /' /etc/locale.gen
+locale-gen >/dev/null
 
 echo "-- Codex and Claude Code"
-npm install -g --silent --no-fund --no-audit @openai/codex@latest @anthropic-ai/claude-code@latest >/dev/null
-codex --version || true
-claude --version || true
+npm install -g --prefix /usr/local --loglevel=error --no-fund --no-audit @openai/codex@latest @anthropic-ai/claude-code@latest >/dev/null
 
 echo "-- user homie"
 id homie >/dev/null 2>&1 || useradd --create-home --shell /bin/bash homie
@@ -87,6 +89,16 @@ EOF
 chmod 0755 /usr/local/bin/homie-codex /usr/local/bin/homie-claude
 grep -q 'cd /srv/homie/lab' /home/homie/.bashrc 2>/dev/null || echo 'cd /srv/homie/lab 2>/dev/null' >> /home/homie/.bashrc
 
+echo "-- Checking AI tools as homie"
+(
+  cd "$LAB"
+  for tool in codex claude; do
+    if ! runuser -u homie -- env HOME=/home/homie PATH="$SERVICE_PATH" "$tool" --version; then
+      echo "WARNING: Homie could not run $tool --version. Check /usr/local/bin/$tool in the guest. The dashboard can still run." >&2
+    fi
+  done
+)
+
 if [ "$MANAGE_SSHD" = 1 ]; then
   echo "-- ssh login: keys only"
   apt-get install -y -qq openssh-server >/dev/null
@@ -114,6 +126,7 @@ User=homie
 Group=homie
 WorkingDirectory=$LAB
 Environment=HOME=/home/homie
+Environment=PATH=$SERVICE_PATH
 Environment=HOMIE_LISTEN=:$HOMIE_PORT
 Environment=HOMIE_URL=$URL
 ExecStart=/usr/local/bin/homie serve

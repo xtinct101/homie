@@ -100,14 +100,32 @@ else
   say "Finding a Debian template"
   TSTORE="$(pvesm status --content vztmpl | awk 'NR>1 && $3=="active"{print $1; exit}')"
   [ -n "$TSTORE" ] || die "no storage holds templates (vztmpl)"
+  # Older pve-container builds reject Debian 13 point releases after
+  # extracting the rootfs. Select a compatible template before pct create.
+  pve_container="$(dpkg-query -W -f='${Version}' pve-container 2>/dev/null || true)"
+  case "$pve_container" in
+    5.*) minimum=5.3.1 ;;   # Proxmox VE 8
+    *)   minimum=6.0.10 ;;  # Proxmox VE 9 and later
+  esac
+  debian13=0
+  if [ -n "$pve_container" ] && dpkg --compare-versions "$pve_container" ge "$minimum"; then
+    debian13=1
+  else
+    echo "Cannot confirm Debian 13 support with pve-container ${pve_container:-unknown}. Looking for Debian 12."
+  fi
   pveam update >/dev/null || true
-  TMPL="$(pveam available --section system | awk '$2 ~ /^debian-(12|13)-standard/ {print $2}' | sort -V | tail -1)"
-  [ -n "$TMPL" ] || die "no Debian template available from pveam"
+  TMPL="$(pveam available --section system | awk -v allow13="$debian13" '
+    $2 ~ /^debian-12-standard_/ || (allow13 && $2 ~ /^debian-13-standard_/) {print $2}
+  ' | sort -V | tail -1)"
+  if [ -z "$TMPL" ]; then
+    [ "$debian13" = 1 ] || die "No Debian 12 template available. Update pve-container on this node for Debian 13 support, then retry. No guest was created."
+    die "No Debian 12 or 13 standard template available from pveam."
+  fi
   if ! pveam list "$TSTORE" | grep -q "$TMPL"; then
     pveam download "$TSTORE" "$TMPL"
   fi
 
-  say "Creating LXC $VMID ($NAME) on $STORAGE, bridge $BRIDGE"
+  say "Creating LXC $VMID ($NAME) from $TMPL on $STORAGE, bridge $BRIDGE"
   pct create "$VMID" "$TSTORE:vztmpl/$TMPL" \
     --hostname "$NAME" --unprivileged 1 --features nesting=1 \
     --cores "$CORES" --memory "$MEMORY" --swap "$SWAP" \
@@ -162,7 +180,7 @@ protected_json="$(printf '"%s",' "${PROTECT[@]}")"
 protected_json="[${protected_json%,}]"
 NODE_NAME="$(hostname)"
 pct exec "$VMID" -- env MANAGE_SSHD="$MANAGE_SSHD" NODE_IP="$NODE_IP" NODE_NAME="$NODE_NAME" AGENT_USER="$AGENT_USER" PROTECTED="$protected_json" \
-  HOMIE_PORT="$PORT" CT_IP="$CT_IP" bash /root/homie-install/guest-setup.sh
+  HOMIE_PORT="$PORT" CT_IP="$CT_IP" LANG=C.UTF-8 LC_ALL=C.UTF-8 bash /root/homie-install/guest-setup.sh
 
 # ---------------------------------------------------------------- SSH: LXC -> node, host key pinned
 say "Connecting the LXC to the node over SSH"
@@ -225,7 +243,7 @@ else
 fi
 cat <<EOF
 
-Homie is ready on $NAME ($VMID). $OPEN
+Homie dashboard is ready on $NAME ($VMID). $OPEN
   $LINK
 
 Homie uses a self-signed certificate. Check the address and compare its SHA-256 fingerprint before trusting it.
