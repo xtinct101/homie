@@ -31,11 +31,13 @@ type Claude struct {
 	loginIn io.WriteCloser
 	loginP  *exec.Cmd
 	// loginFail says why Claude refused the pasted code, if it did.
-	loginFail string
-	models    []Model
-	modelsAt  time.Time
-	status    Status
-	checked   time.Time
+	loginFail       string
+	models          []Model
+	modelsAt        time.Time
+	modelGeneration uint64
+	statusMu        sync.Mutex
+	status          Status
+	checked         time.Time
 	// SaveToken stores a token captured from the sign-in flow.
 	SaveToken func(tok string) error
 }
@@ -69,6 +71,7 @@ func (c *Claude) Models(ctx context.Context) ([]Model, error) {
 		c.mu.Unlock()
 		return m, nil
 	}
+	generation := c.modelGeneration
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -117,6 +120,10 @@ func (c *Claude) Models(ctx context.Context) ([]Model, error) {
 			list = append(list, Model{ID: m.Value, Name: m.DisplayName, Description: m.Description, Efforts: m.Efforts, Default: m.Value == "default"})
 		}
 		c.mu.Lock()
+		if generation != c.modelGeneration {
+			c.mu.Unlock()
+			return nil, errors.New("Claude account changed while loading models. Refresh the model list")
+		}
 		c.models, c.modelsAt = list, time.Now()
 		c.mu.Unlock()
 		return list, nil
@@ -125,6 +132,8 @@ func (c *Claude) Models(ctx context.Context) ([]Model, error) {
 }
 
 func (c *Claude) Status(ctx context.Context) Status {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
 	st := Status{Name: "claude", Label: "Claude"}
 	if _, err := exec.LookPath(c.Bin); err != nil {
 		st.Error = "Claude Code is not installed"
@@ -162,6 +171,10 @@ func (c *Claude) Status(ctx context.Context) Status {
 		}
 	}
 	c.mu.Lock()
+	if st.SignedIn != c.status.SignedIn || st.Account != c.status.Account {
+		c.models = nil
+		c.modelGeneration++
+	}
 	c.status, c.checked = st, time.Now()
 	if st.SignedIn {
 		c.login = nil
@@ -221,9 +234,7 @@ func (c *Claude) Login(ctx context.Context) (*Login, error) {
 				if c.SaveToken != nil {
 					c.SaveToken(tok)
 				}
-				c.mu.Lock()
-				c.login, c.checked = nil, time.Time{}
-				c.mu.Unlock()
+				c.Forget()
 				cmd.Process.Kill()
 				return
 			}
@@ -292,10 +303,13 @@ func (c *Claude) LoginFailed() string {
 
 // Forget clears the cached status after the token changed.
 func (c *Claude) Forget() {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
 	c.mu.Lock()
 	c.checked = time.Time{}
 	c.login = nil
 	c.models = nil
+	c.modelGeneration++
 	c.mu.Unlock()
 }
 

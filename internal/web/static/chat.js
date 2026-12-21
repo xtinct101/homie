@@ -367,6 +367,9 @@ function createChat() {
         if (conv !== current || !options.contains(models)) return;
         const info = all[runtime] || {};
         const list = info.models || [];
+        if (!current.id && current.model && list.length && !list.some(m => m.id === current.model)) {
+          current.model = current.effort = '';
+        }
         const pref = current.model ? current : info.chat || {};
         const selected = list.find((m) => m.id === pref.model) || (!pref.model && list[0]);
         const effort = pref.effort || selected?.default_effort;
@@ -533,6 +536,7 @@ function createChat() {
     open,
     page,
     defaultsChanged,
+    modelsChanged: controls,
     close() {
       document.removeEventListener('pointerdown', outside);
       window.removeEventListener('resize', resizeInput);

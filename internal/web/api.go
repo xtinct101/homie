@@ -153,7 +153,27 @@ func (s *Server) testNotify(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- AI accounts
 
 func (s *Server) runtimes(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, []agent.Status{s.Codex.Status(r.Context()), s.Claude.Status(r.Context())})
+}
+
+func (s *Server) runtimeRefresh(w http.ResponseWriter, r *http.Request) {
+	var status agent.Status
+	switch r.PathValue("name") {
+	case "codex":
+		status = s.Codex.Refresh(r.Context())
+	case "claude":
+		s.Claude.Forget()
+		status = s.Claude.Status(r.Context())
+	default:
+		jsonErr(w, http.StatusBadRequest, errors.New("unknown AI"))
+		return
+	}
+	if status.Error != "" {
+		jsonErr(w, http.StatusBadGateway, errors.New(status.Error))
+		return
+	}
+	writeJSON(w, status)
 }
 
 func (s *Server) runtimeLogin(w http.ResponseWriter, r *http.Request) {

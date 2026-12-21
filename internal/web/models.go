@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	"homie/internal/agent"
@@ -18,21 +19,18 @@ func modelKey(runtime string, deep bool) string {
 	return runtime
 }
 
-// modelPref is the chosen model for a runtime and use, or Homie's suggestion
-// when none was chosen yet.
-func (s *Server) modelPref(ctx context.Context, runtime string, deep bool) store.ModelPref {
-	if p, ok := s.Store.Config().Models[modelKey(runtime, deep)]; ok && p.Model != "" {
+// Keep saved preferences across account switches, but only offer a model
+// the current account actually lists.
+func (s *Server) modelPref(list []agent.Model, runtime string, deep bool) store.ModelPref {
+	p := s.Store.Config().Models[modelKey(runtime, deep)]
+	for _, m := range list {
+		if m.ID != p.Model {
+			continue
+		}
+		if len(m.Efforts) > 0 && !slices.Contains(m.Efforts, p.Effort) {
+			p.Effort = m.DefaultEffort
+		}
 		return p
-	}
-	rt := s.Agents.Runtimes[runtime]
-	if rt == nil {
-		return store.ModelPref{}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	list, err := rt.Models(ctx)
-	if err != nil {
-		return store.ModelPref{}
 	}
 	m, e := agent.Suggest(runtime, list, deep)
 	return store.ModelPref{Model: m, Effort: e}
@@ -40,7 +38,17 @@ func (s *Server) modelPref(ctx context.Context, runtime string, deep bool) store
 
 // setConvModel gives a new conversation its model.
 func (s *Server) setConvModel(ctx context.Context, id, runtime string, deep bool) {
-	p := s.modelPref(ctx, runtime, deep)
+	rt := s.Agents.Runtimes[runtime]
+	if rt == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	list, err := rt.Models(ctx)
+	p := s.modelPref(list, runtime, deep)
+	if err != nil {
+		p = s.Store.Config().Models[modelKey(runtime, deep)]
+	}
 	s.Store.EditConv(id, func(c *store.Conv) { c.Model, c.Effort = p.Model, p.Effort })
 }
 
@@ -53,16 +61,17 @@ type modelsOut struct {
 
 // models lists each runtime's models and the current choices.
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	out := map[string]modelsOut{}
 	for _, name := range []string{"codex", "claude"} {
 		rt := s.Agents.Runtimes[name]
-		if rt == nil {
+		if rt == nil || !rt.Status(r.Context()).SignedIn {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		list, err := rt.Models(ctx)
 		cancel()
-		o := modelsOut{Models: list, Chat: s.modelPref(r.Context(), name, false), Deep: s.modelPref(r.Context(), name, true)}
+		o := modelsOut{Models: list, Chat: s.modelPref(list, name, false), Deep: s.modelPref(list, name, true)}
 		if err != nil {
 			o.Error = err.Error()
 		}

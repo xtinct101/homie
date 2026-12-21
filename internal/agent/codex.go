@@ -24,21 +24,24 @@ type Codex struct {
 	Bin string
 	Cwd string
 
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	wmu      sync.Mutex
-	next     int64
-	calls    map[int64]chan rpcReply
-	threads  map[string]chan rpcMsg // thread id -> running turn
-	loaded   map[string]bool
-	login    *Login
-	loginID  string
-	account  string
-	signedIn bool
-	checked  time.Time
-	models   []Model
-	modelsAt time.Time
+	mu              sync.Mutex
+	cmd             *exec.Cmd
+	in              io.WriteCloser
+	wmu             sync.Mutex
+	next            int64
+	calls           map[int64]chan rpcReply
+	threads         map[string]chan rpcMsg // thread id -> running turn
+	loaded          map[string]bool
+	login           *Login
+	loginID         string
+	account         string
+	signedIn        bool
+	checked         time.Time
+	statusMu        sync.Mutex
+	refreshed       time.Time
+	models          []Model
+	modelsAt        time.Time
+	modelGeneration uint64
 	// ready closes when the app-server finished its initialize handshake;
 	// Codex answers "Not initialized" to anything sent before that.
 	ready   chan struct{}
@@ -181,6 +184,7 @@ func (c *Codex) dispatch(m rpcMsg) {
 		if p.Success {
 			c.login = nil
 			c.checked = time.Time{}
+			c.invalidateModels()
 		} else if c.login != nil {
 			c.login.Error = p.Error
 		}
@@ -189,6 +193,7 @@ func (c *Codex) dispatch(m rpcMsg) {
 	case "account/updated":
 		c.mu.Lock()
 		c.checked = time.Time{}
+		c.invalidateModels()
 		c.mu.Unlock()
 		return
 	}
@@ -282,7 +287,12 @@ func (c *Codex) rawCall(ctx context.Context, method string, params any) (json.Ra
 	}
 }
 
-// Status reads the ChatGPT account, at most every 30 seconds.
+// Caller holds mu. In-flight replies from a previous account must not refill the cache.
+func (c *Codex) invalidateModels() {
+	c.models = nil
+	c.modelGeneration++
+}
+
 // Models lists the models Codex offers (cached for 10 minutes).
 func (c *Codex) Models(ctx context.Context) ([]Model, error) {
 	c.mu.Lock()
@@ -291,6 +301,7 @@ func (c *Codex) Models(ctx context.Context) ([]Model, error) {
 		c.mu.Unlock()
 		return m, nil
 	}
+	generation := c.modelGeneration
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -329,12 +340,25 @@ func (c *Codex) Models(ctx context.Context) ([]Model, error) {
 		out = append(out, m)
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation != c.modelGeneration {
+		return nil, errors.New("Codex account changed while loading models. Refresh the model list")
+	}
 	c.models, c.modelsAt = out, time.Now()
-	c.mu.Unlock()
 	return out, nil
 }
 
 func (c *Codex) Status(ctx context.Context) Status {
+	return c.readAccount(ctx, false)
+}
+
+func (c *Codex) Refresh(ctx context.Context) Status {
+	return c.readAccount(ctx, true)
+}
+
+func (c *Codex) readAccount(ctx context.Context, force bool) Status {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
 	st := Status{Name: "codex", Label: "Codex"}
 	if _, err := exec.LookPath(c.Bin); err != nil {
 		st.Error = "Codex is not installed"
@@ -342,7 +366,9 @@ func (c *Codex) Status(ctx context.Context) Status {
 	}
 	st.Installed = true
 	c.mu.Lock()
-	fresh := time.Since(c.checked) < 30*time.Second
+	// Refresh managed ChatGPT claims occasionally, never on every login poll.
+	refresh := force || (c.signedIn && time.Since(c.refreshed) >= 15*time.Minute)
+	fresh := !refresh && time.Since(c.checked) < 30*time.Second
 	st.SignedIn, st.Account, st.Login = c.signedIn, c.account, c.login
 	c.mu.Unlock()
 	if fresh {
@@ -350,7 +376,7 @@ func (c *Codex) Status(ctx context.Context) Status {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	res, err := c.call(ctx, "account/read", map[string]any{})
+	res, err := c.call(ctx, "account/read", map[string]any{"refreshToken": refresh})
 	if err != nil {
 		st.Error = err.Error()
 		return st
@@ -362,14 +388,23 @@ func (c *Codex) Status(ctx context.Context) Status {
 			PlanType string `json:"planType"`
 		} `json:"account"`
 	}
-	json.Unmarshal(res, &r)
+	if err := json.Unmarshal(res, &r); err != nil {
+		st.Error = "Could not read the Codex account"
+		return st
+	}
 	c.mu.Lock()
 	c.checked = time.Now()
+	if refresh || !c.signedIn {
+		c.refreshed = c.checked
+	}
 	c.signedIn = r.Account != nil
 	c.account = ""
 	if r.Account != nil {
 		c.account = strings.TrimSpace(r.Account.Email + " " + planLabel(r.Account.PlanType))
 		c.login = nil
+	}
+	if force || st.SignedIn != c.signedIn || st.Account != c.account {
+		c.invalidateModels()
 	}
 	st.SignedIn, st.Account, st.Login = c.signedIn, c.account, c.login
 	c.mu.Unlock()
@@ -406,9 +441,15 @@ func (c *Codex) Login(ctx context.Context) (*Login, error) {
 }
 
 func (c *Codex) Logout(ctx context.Context) error {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
 	_, err := c.call(ctx, "account/logout", map[string]any{})
 	c.mu.Lock()
 	c.checked = time.Time{}
+	if err == nil {
+		c.signedIn, c.account, c.login = false, "", nil
+		c.invalidateModels()
+	}
 	c.mu.Unlock()
 	return err
 }

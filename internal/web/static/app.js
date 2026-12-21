@@ -201,7 +201,8 @@ async function boot() {
 
 async function refreshState() {
   const [st, rts, convs] = await Promise.all([api('GET', '/api/state'), api('GET', '/api/runtimes'), api('GET', '/api/conversations')]);
-  S.state = st; S.runtimes = rts; S.convs = convs;
+  S.state = st; S.convs = convs;
+  updateAccounts(rts);
 }
 
 window.addEventListener('hashchange', () => { if (S.me && S.me.authed) render(); });
@@ -387,7 +388,7 @@ async function renderSetup(main) {
     panel('4. Learn your lab',
       h('p', {}, 'Homie inspects your lab in Read only mode and writes local notes. Review the inventory, conventions and suggested skills before finishing.'),
       start, h('p', {class:'mu small'}, 'You can set up notifications and change the daily check in ', jump('Settings → Lab', 'settings/lab'), '.'))));
-  accountsInto(accounts, null, () => { models.refresh(true); drawStart(); });
+  accountsInto(accounts, () => { models.refresh(); drawStart(); });
   check(false);
   resume();
 }
@@ -406,15 +407,37 @@ function protectedEditor() {
   return wrap;
 }
 
-function accountsInto(el, redraw, onChange) {
-  const draw = async () => {
-    const before = JSON.stringify((S.runtimes || []).map((r) => r.signed_in));
-    try { S.runtimes = await api('GET', '/api/runtimes'); } catch (e) { /* keep */ }
-    set(el, ...S.runtimes.map((r) => accountRow(r, draw)));
-    if (onChange && before !== JSON.stringify(S.runtimes.map((r) => r.signed_in))) { S.models = null; onChange(); S.chat?.defaultsChanged(); }
+function updateAccounts(runtimes, force = false) {
+  const key = list => JSON.stringify(list.map(r => [r.name, r.signed_in, r.account]));
+  const changed = force || key(S.runtimes) !== key(runtimes);
+  S.runtimes = runtimes;
+  if (changed) {
+    S.models = null;
+    S.chat?.modelsChanged();
+  }
+  return changed;
+}
+
+function accountsInto(el, onChange) {
+  let request = 0;
+  const render = () => set(el, ...S.runtimes.map(r => accountRow(r, draw)));
+  const draw = async (refreshName, quiet = false) => {
+    const id = ++request;
+    const session = S.me;
+    try {
+      const updated = refreshName ? await api('POST', '/api/runtimes/' + refreshName + '/refresh', {}) : null;
+      const list = updated ? S.runtimes.map(r => r.name === refreshName ? updated : r) : await api('GET', '/api/runtimes');
+      if (id !== request || session !== S.me) return;
+      const changed = updateAccounts(list, !!refreshName);
+      if (!el.isConnected) return;
+      if (changed) onChange();
+      if (changed || !quiet) render();
+    } catch (e) { if (!quiet) toast(e.message); }
   };
-  set(el, ...S.runtimes.map((r) => accountRow(r, draw)));
-  draw();
+  render();
+  every(60000, () => {
+    if (!document.hidden && el.offsetWidth && !el.querySelector('[aria-busy=true]')) draw(null, true);
+  });
 }
 
 function accountRow(r, redraw) {
@@ -425,10 +448,13 @@ function accountRow(r, redraw) {
       r.error && !r.signed_in ? h('div', { class: 'mu small' }, r.error) : null));
   if (!r.installed) { row.append(h('span', { class: 'pill g' }, 'Not installed')); return row; }
   if (r.signed_in) {
-    row.append(h('span', { class: 'pill' }, 'Connected'), button('Sign out', 's ghost', async () => {
-      if (!confirm('Sign ' + plan + ' out of Homie?')) return;
-      await api('POST', '/api/runtimes/' + r.name + '/logout', {}); redraw();
-    }));
+    row.append(h('span', { class: 'pill' }, 'Connected'),
+      button('Refresh plan and models', 's', () => redraw(r.name)),
+      button('Sign out', 's ghost', async () => {
+        if (!confirm('Sign ' + plan + ' out of Homie?')) return;
+        await api('POST', '/api/runtimes/' + r.name + '/logout', {});
+        await redraw();
+      }));
     return row;
   }
   row.append(button(r.name === 'codex' ? 'Sign in with ChatGPT' : 'Sign in with Claude', 's', async () => {
@@ -450,8 +476,12 @@ function modeName(m) { return (modes.find((x) => x[0] === m) || modes[1])[1]; }
 
 const effortName = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' };
 
-async function loadModels(fresh) {
-  if (!S.models || fresh) S.models = api('GET', '/api/models').catch(e => { S.models = null; throw e; });
+async function loadModels() {
+  if (!S.models) {
+    const request = api('GET', '/api/models');
+    S.models = request;
+    request.catch(() => { if (S.models === request) S.models = null; });
+  }
   return S.models;
 }
 
@@ -469,8 +499,7 @@ function modelSelects(list, cur, onPick, label) {
     set(info, m && m.description ? m.description : '');
   };
   set(model, ...list.map((m) => h('option', { value: m.id }, m.name)));
-  if (cur.model && !find(cur.model)) model.prepend(h('option', { value: cur.model }, cur.model));
-  model.value = cur.model || (list[0] && list[0].id) || '';
+  model.value = find(cur.model)?.id || list[0]?.id || '';
   fill();
   if (cur.effort && [...effort.options].some((o) => o.value === cur.effort)) effort.value = cur.effort;
   model.onchange = () => {
@@ -487,12 +516,15 @@ function modelSelects(list, cur, onPick, label) {
 // and one for studying the lab, the daily check and writing skills.
 function modelsEditor() {
   const wrap = h('div', { class: 'stack', style: 'gap:12px' });
-  const draw = async (fresh) => {
+  let revision = 0;
+  const draw = async () => {
+    const id = ++revision;
     const signed = (S.runtimes || []).filter((r) => r.signed_in);
     if (!signed.length) { set(wrap, h('p', { class: 'mu small', style: 'margin:0' }, 'Connect an account above to choose its models.')); return; }
     set(wrap, h('p', { class: 'mu small', style: 'margin:0' }, h('span', { class: 'spin' }), ' Loading models…'));
     let all;
-    try { all = await loadModels(fresh); } catch (e) { set(wrap, h('div', { class: 'err' }, e.message)); return; }
+    try { all = await loadModels(); } catch (e) { if (id === revision) set(wrap, h('div', { class: 'err' }, e.message)); return; }
+    if (id !== revision) return;
     const save = async (key, model, effort) => {
       try { await api('POST', '/api/settings', { models: { [key]: { model, effort } } }); S.models = null; S.chat.defaultsChanged(); toast('Saved'); } catch (e) { toast(e.message); }
     };
@@ -509,7 +541,7 @@ function modelsEditor() {
     }));
   };
   wrap.refresh = draw;
-  draw(false);
+  draw();
   return wrap;
 }
 
@@ -737,7 +769,7 @@ async function pageSettings(main, groupName) {
   for (const group of groups) tabs.append(h('button',{type:'button',class:'tab',onclick:()=>choose(group)},group));
   choose(groupName === 'updates' ? 'Updates' : groupName === 'lab' ? 'Lab' : S.settingsGroup || 'AI');
   main.append(tabs,sections);
-  accountsInto(accounts, () => pageSettingsRedraw(), () => settingsModels.refresh(true));
+  accountsInto(accounts, () => settingsModels.refresh());
   try {
     const log = await api('GET', '/api/audit');
     set(audit, log.length ? h('div', { class: 'tblwrap' }, h('table', { class: 'tbl' }, h('tbody', {}, log.slice(0, 30).map((a) => h('tr', {},
@@ -746,6 +778,5 @@ async function pageSettings(main, groupName) {
       h('p', { class: 'mu small' }, 'Nothing yet. Every change Homie makes in the lab is listed here.'));
   } catch (e) { set(audit, h('div', { class: 'err' }, e.message)); }
 }
-function pageSettingsRedraw() { if (route().split('/')[0] === 'settings') render(); }
 
 boot();

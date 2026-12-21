@@ -88,6 +88,7 @@ func (s *Server) Handler() http.Handler {
 	api("POST /api/settings/test-notify", s.testNotify)
 	api("POST /api/settings/password", s.changePassword)
 	api("GET /api/runtimes", s.runtimes)
+	api("POST /api/runtimes/{name}/refresh", s.runtimeRefresh)
 	api("POST /api/runtimes/{name}/login", s.runtimeLogin)
 	api("POST /api/runtimes/{name}/logout", s.runtimeLogout)
 	api("POST /api/runtimes/claude/code", s.claudeCode)
