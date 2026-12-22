@@ -270,15 +270,8 @@ func (s *Server) listConvs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) newConv(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Runtime string `json:"runtime"`
-		Text    string `json:"text"`
-		About   string `json:"about"`
-		Model   string `json:"model"`
-		Effort  string `json:"effort"`
-		Mode    string `json:"mode"`
-	}
-	if !readJSON(w, r, &in) {
+	var in chatInput
+	if !readChat(w, r, &in) {
 		return
 	}
 	if in.Runtime == "" {
@@ -307,8 +300,9 @@ func (s *Server) newConv(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.setConvModel(r.Context(), c.ID, in.Runtime, false)
 	}
-	if strings.TrimSpace(in.Text) != "" {
-		if err := s.Agents.Send(c.ID, strings.TrimSpace(in.Text), false); err != nil {
+	if in.Text != "" || len(in.Images) > 0 {
+		if err := s.sendChat(c.ID, in); err != nil {
+			s.Store.DeleteConv(c.ID)
 			jsonErr(w, http.StatusConflict, err)
 			return
 		}
@@ -387,20 +381,27 @@ func (s *Server) deleteConv(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusConflict, errors.New("stop it first"))
 		return
 	}
-	s.Store.DeleteConv(id)
+	if err := s.Store.DeleteConv(id); err != nil {
+		if os.IsNotExist(err) {
+			http.NotFound(w, r)
+			return
+		}
+		jsonErr(w, http.StatusInternalServerError, errors.New("could not delete conversation"))
+		return
+	}
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
 func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Text string }
-	if !readJSON(w, r, &in) {
+	var in chatInput
+	if !readChat(w, r, &in) {
 		return
 	}
-	if strings.TrimSpace(in.Text) == "" {
-		jsonErr(w, http.StatusBadRequest, errors.New("type a message"))
+	if in.Text == "" && len(in.Images) == 0 {
+		jsonErr(w, http.StatusBadRequest, errors.New("type a message or attach an image"))
 		return
 	}
-	if err := s.Agents.Send(r.PathValue("id"), strings.TrimSpace(in.Text), false); err != nil {
+	if err := s.sendChat(r.PathValue("id"), in); err != nil {
 		jsonErr(w, http.StatusConflict, err)
 		return
 	}

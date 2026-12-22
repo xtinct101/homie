@@ -264,10 +264,20 @@ func (s *Store) EditConv(id string, fn func(*Conv)) (*Conv, error) {
 
 func (s *Store) DeleteConv(id string) error {
 	s.cmu.Lock()
+	defer s.cmu.Unlock()
+	if s.conv[id] == nil {
+		return os.ErrNotExist
+	}
+	if err := os.RemoveAll(s.convPath(id, ".images")); err != nil {
+		return err
+	}
+	for _, ext := range []string{".jsonl", ".json"} {
+		if err := os.Remove(s.convPath(id, ext)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
 	delete(s.conv, id)
-	s.cmu.Unlock()
-	os.Remove(s.convPath(id, ".jsonl"))
-	return os.Remove(s.convPath(id, ".json"))
+	return nil
 }
 
 func (s *Store) convPath(id, ext string) string {

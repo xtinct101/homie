@@ -500,7 +500,7 @@ func (c *Codex) Run(ctx context.Context, t *Turn) error {
 
 	turn := map[string]any{
 		"threadId": threadID,
-		"input":    []map[string]any{{"type": "text", "text": withCapabilities(t.Text)}},
+		"input":    t.codexInput(true),
 	}
 	if t.Conv.Model != "" {
 		turn["model"] = t.Conv.Model
@@ -519,12 +519,12 @@ func (c *Codex) Run(ctx context.Context, t *Turn) error {
 	}
 	json.Unmarshal(res, &started)
 	turnID := started.Turn.ID
-	t.SetSteer(func(text string) error {
+	t.SetSteer(func(msg Message) error {
 		sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_, err := c.call(sctx, "turn/steer", map[string]any{
 			"threadId": threadID, "expectedTurnId": turnID,
-			"input": []map[string]any{{"type": "text", "text": text}},
+			"input": msg.codexInput(false),
 		})
 		return err
 	})

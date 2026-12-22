@@ -33,8 +33,8 @@ type live struct {
 	partial map[string]string // text id -> text so far
 	output  map[string]string // step id -> output so far
 	cancel  context.CancelFunc
-	turn    *Turn    // the running turn, for messages sent mid-turn
-	queue   []string // messages waiting for the next turn
+	turn    *Turn     // the running turn, for messages sent mid-turn
+	queue   []Message // messages waiting for the next turn
 	pending map[string]*pending
 	allowed map[string]bool
 }
@@ -159,10 +159,15 @@ func (m *Manager) Subscribe(convID string, since int64) (past []json.RawMessage,
 // While a turn runs, the message goes into it (as in the desktop apps);
 // if the agent can't take it right now, it runs as soon as the turn ends.
 func (m *Manager) Send(convID, text string, readOnly bool) error {
-	return m.send(convID, text, readOnly, true)
+	return m.send(convID, Message{Text: text}, readOnly, true)
 }
 
-func (m *Manager) send(convID, text string, readOnly, showUser bool) error {
+func (m *Manager) SendMessage(convID string, msg Message) error {
+	return m.send(convID, msg, false, true)
+}
+
+func (m *Manager) send(convID string, msg Message, readOnly, showUser bool) error {
+	text := msg.Text
 	c := m.Store.Conv(convID)
 	if c == nil {
 		return fmt.Errorf("no conversation %s", convID)
@@ -174,9 +179,18 @@ func (m *Manager) send(convID, text string, readOnly, showUser bool) error {
 	l := m.get(convID)
 	m.mu.Lock()
 	if l.cancel != nil {
+		// Each queued image message can retain up to 8 MiB while a tool runs.
+		if len(msg.Images) > 0 && len(l.queue) >= 4 {
+			m.mu.Unlock()
+			return errors.New("wait for the queued messages to finish before sending more images")
+		}
 		// A one-question card that is waiting takes the message as its answer.
 		for id, p := range l.pending {
 			if p.ev.Type == "question" && len(p.ev.Questions) == 1 {
+				if len(msg.Images) > 0 {
+					m.mu.Unlock()
+					return errors.New("answer the pending question before sending an image")
+				}
 				delete(l.pending, id)
 				m.mu.Unlock()
 				p.ch <- Decision{Action: "approve", Answers: [][]string{{text}}}
@@ -185,16 +199,18 @@ func (m *Manager) send(convID, text string, readOnly, showUser bool) error {
 		}
 		running := l.turn
 		m.mu.Unlock()
-		m.Emit(convID, Event{Type: "user", Text: text})
-		if running == nil || running.Steer(text) != nil {
+		if showUser {
+			m.Emit(convID, msg.userEvent())
+		}
+		if running == nil || running.Steer(msg) != nil {
 			m.mu.Lock()
 			if l.cancel != nil {
-				l.queue = append(l.queue, text)
+				l.queue = append(l.queue, msg)
 				m.mu.Unlock()
 				return nil
 			}
 			m.mu.Unlock()
-			return m.send(convID, text, readOnly, false) // the turn just ended
+			return m.send(convID, msg, readOnly, false) // the turn just ended
 		}
 		return nil
 	}
@@ -203,7 +219,11 @@ func (m *Manager) send(convID, text string, readOnly, showUser bool) error {
 	m.mu.Unlock()
 
 	if c.Title == "" || c.Title == "New conversation" {
-		m.Store.EditConv(convID, func(c *store.Conv) { c.Title = titleFrom(text) })
+		title := titleFrom(text)
+		if text == "" && len(msg.Images) > 0 {
+			title = "Image review"
+		}
+		m.Store.EditConv(convID, func(c *store.Conv) { c.Title = title })
 	}
 	m.Store.EditConv(convID, func(c *store.Conv) { c.Running = true })
 	agentText := text
@@ -211,13 +231,15 @@ func (m *Manager) send(convID, text string, readOnly, showUser bool) error {
 		agentText = "This is about " + c.About + " (from a button in Homie's admin pages). " + text
 	}
 	if showUser {
-		m.Emit(convID, Event{Type: "user", Text: text, About: c.About})
+		ev := msg.userEvent()
+		ev.About = c.About
+		m.Emit(convID, ev)
 	}
 	m.Emit(convID, Event{Type: "turn", ID: "t", Status: "running", Runtime: c.Runtime})
 
 	t := &Turn{
 		Conv:     m.Store.Conv(convID),
-		Text:     agentText,
+		Message:  Message{Text: agentText, Images: msg.Images},
 		ReadOnly: readOnly,
 		Policy:   m.Policy,
 		Emit:     func(ev Event) { m.Emit(convID, ev) },
@@ -258,14 +280,26 @@ func (m *Manager) send(convID, text string, readOnly, showUser bool) error {
 			close(p.ch)
 			delete(l.pending, id)
 		}
-		queued := strings.Join(l.queue, "\n\n")
-		l.queue = nil
+		// Preserve the order and caption of each queued image message.
+		var queued *Message
+		if status == "stopped" {
+			l.queue = nil
+		} else if len(l.queue) > 0 {
+			next := l.queue[0]
+			l.queue[0] = Message{}
+			l.queue = l.queue[1:]
+			for len(next.Images) == 0 && len(l.queue) > 0 && len(l.queue[0].Images) == 0 {
+				next.Text += "\n\n" + l.queue[0].Text
+				l.queue = l.queue[1:]
+			}
+			queued = &next
+		}
 		m.mu.Unlock()
 		m.Store.EditConv(convID, func(c *store.Conv) { c.Running, c.Waiting = false, false })
 		m.Emit(convID, Event{Type: "turn", ID: "t", Status: status})
 		cancel()
-		if queued != "" && status != "stopped" {
-			if err := m.send(convID, queued, readOnly, false); err != nil {
+		if queued != nil {
+			if err := m.send(convID, *queued, readOnly, false); err != nil {
 				m.Emit(convID, Event{Type: "error", Text: err.Error()})
 			}
 		}

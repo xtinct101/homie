@@ -405,3 +405,17 @@ select.field.sel{appearance:none;cursor:pointer;padding-right:31px;background:#1
 .release-notes{white-space:pre-wrap;max-height:240px;overflow:auto;margin-top:8px}
 .release-path ol{margin:5px 0 0;padding-left:20px}
 .release-path li+li{margin-top:4px}
+
+/* Images stay in the draft until the user sends the message. */
+.composer.dragging{border-color:var(--lime);background:var(--selected)}
+.prompt .icon-button{margin:-6px 0 0;min-width:32px;min-height:32px;padding:4px;color:var(--sub)}
+.choice.attach-images{justify-content:flex-start;color:var(--lime)}
+.chat-images{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:6px 4px 10px}
+.chat-photo{position:relative;display:grid;place-items:center;width:54px;height:54px}
+.chat-thumbnail{display:block;width:54px;height:54px;border-radius:7px;border:1px solid var(--rule);background:var(--sheet);overflow:hidden;padding:0;cursor:zoom-in}
+.chat-thumbnail img{display:block;width:100%;height:100%;object-fit:cover}
+.chat-thumbnail:hover{border-color:var(--lime)}
+.chat-photo .icon-button.btn{position:absolute;right:-7px;top:-7px;min-width:24px;min-height:24px;width:24px;height:24px;padding:3px;border:1px solid var(--rule);border-radius:50%;background:var(--sheet)}
+.msgs .chat-thumbnail{width:88px;height:72px}
+.sheet.image-viewer{width:min(95vw,1100px);max-width:95vw}
+.image-viewer img{display:block;margin:auto;max-width:100%;max-height:75dvh;object-fit:contain}

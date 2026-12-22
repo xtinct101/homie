@@ -47,6 +47,7 @@ function createChat() {
         await api('DELETE', '/api/conversations/' + id);
         if (conv.id === id) start();
         drafts.delete(id);
+        photos.remove(id);
         S.convs = S.convs.filter((c) => c.id !== id);
       },
       null,
@@ -69,6 +70,7 @@ function createChat() {
     h('div', { class: 'prompt' }, icon('chevron', 18), input),
     h('div', { class: 'chatfoot' }, suggestions, options, mic, stop, send)
   );
+  const photos = chatImages(input, composer, () => conv.id, sync, () => sending);
   panel.append(head, messages, history, composer);
   let recognition,
     consent = false,
@@ -127,6 +129,7 @@ function createChat() {
     ];
     set(
       suggestions.lastChild,
+      action([icon('paperclip'), 'Attach images'], photos.choose, null, 'attach-images'),
       h('small', {}, 'Suggested questions'),
       prompts.map((q) =>
         action(q, () => {
@@ -145,7 +148,7 @@ function createChat() {
   window.addEventListener('resize', resizeInput);
   function sync() {
     const listening = !!recognition;
-    const hasText = !!input.value.trim();
+    const hasText = !!input.value.trim() || photos.list().length > 0;
     const label = sending ? 'Sending' : listening ? 'Finish dictation' : hasText ? 'Send message' : 'Voice input';
     input.placeholder = listening
       ? 'Listening…'
@@ -153,7 +156,7 @@ function createChat() {
         ? 'Reply to Homie…'
         : 'Ask about ' + subject + ' or describe a task…';
     resizeInput();
-    send.disabled = saving || sending;
+    send.disabled = saving || sending || photos.list().some(item => !item.src);
     mic.hidden = listening;
     stop.hidden = events.turn !== 'running';
     const state = visible() ? 'Hide chat' : stop.hidden ? 'Agent' : waitingCard(events) ? 'Needs you' : 'Working';
@@ -174,7 +177,7 @@ function createChat() {
   input.onkeydown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      if (input.value.trim() || recognition) send.click();
+      if (input.value.trim() || photos.list().length || recognition) send.click();
     }
   };
   function cancelVoice() {
@@ -228,7 +231,10 @@ function createChat() {
   async function submit() {
     if (recognition) return recognition.stop();
     const text = input.value.trim();
-    if (!text) return dictate(true);
+    const attached = photos.list().slice();
+    if (!text && !attached.length) return dictate(true);
+    if (attached.some(item => !item.src)) return;
+    const images = attached.map(item => item.src.split(',')[1]);
     if (saving || sending) return;
     const current = conv;
     const { runtime, mode, model, effort, metric } = current;
@@ -237,14 +243,16 @@ function createChat() {
     show(true);
     try {
       const result = current.id
-        ? await api('POST', '/api/conversations/' + current.id + '/messages', { text })
+        ? await api('POST', '/api/conversations/' + current.id + '/messages', { text, images })
         : await api('POST', '/api/conversations', {
             runtime,
+            images,
             mode,
             model,
             effort,
             text: metric ? text + '\n\nMetric history: ' + metric.key + ' (' + metric.range + ')' : text,
           });
+      photos.sent(current.id, attached, current.id || result.id);
       if (conv !== current) {
         if (drafts.get(current.id) === draft) {
           drafts.delete(current.id);
@@ -424,7 +432,7 @@ function createChat() {
   function select(next) {
     close();
     if (conv && conv.id !== next.id) {
-      if (!conv.id) unsent = input.value ? conv : null;
+      if (!conv.id) unsent = input.value || photos.list().length ? conv : null;
       if (input.value) drafts.set(conv.id, input.value);
       else drafts.delete(conv.id);
     }
@@ -447,7 +455,7 @@ function createChat() {
     }
     controls();
     events = { order: [], map: {}, seq: 0, turn: conv.running ? 'running' : null };
-    sync();
+    photos.render();
     set(status);
     set(messages);
     tools.hidden = !visible() || !conv.id;
@@ -499,11 +507,12 @@ function createChat() {
     return { title: 'New chat', mode: S.state.default_mode || 'ask', runtime: S.state.default_runtime || 'codex' };
   }
   function start(draft, metric) {
-    if (draft && (conv.id ? drafts.get(undefined) : input.value) && !confirm('Replace your unsent new chat draft?')) return;
+    if (draft && ((conv.id ? drafts.get(undefined) : input.value) || photos.has(undefined)) && !confirm('Replace your unsent new chat draft?')) return;
     if (draft) {
+      photos.remove(undefined);
       select({ ...fresh(), mode: 'read', metric });
       input.value = draft;
-    } else if (conv.id || !input.value) select(unsent || fresh());
+    } else if (conv.id || (!input.value && !photos.list().length)) select(unsent || fresh());
     show(true);
   }
   async function open(id) {
@@ -527,7 +536,7 @@ function createChat() {
   head.hidden = true;
   toggle.setAttribute('aria-expanded', 'false');
   function defaultsChanged() {
-    if (!conv.id && !input.value) select(fresh());
+    if (!conv.id && !input.value && !photos.list().length) select(fresh());
   }
   return {
     panel,
@@ -656,7 +665,12 @@ function drawConv(id, st, folds) {
     switch (e.type) {
       case 'user':
         flush();
-        out.push(fold(key, 'You', [e.about ? badge(e.about, 'b') : null, h('div', { class: 'b' }, e.text)], true, 'you'));
+        if (e.images?.length && !e.thumbnails) {
+          e.thumbnails = h('div', { class:'chat-images' }, e.images.map((name, i) =>
+            chatThumbnail('/api/conversations/' + encodeURIComponent(id) + '/images/' + encodeURIComponent(name), i+1)));
+        }
+        out.push(fold(key, 'You', [e.about ? badge(e.about, 'b') : null, e.thumbnails,
+          e.text ? h('div', { class: 'b' }, e.text) : null], true, 'you'));
         break;
       case 'text': {
         flush();

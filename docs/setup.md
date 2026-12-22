@@ -94,6 +94,10 @@ pct exec "$VMID" -- systemctl restart homie
 
 Select **Agent** for chat history and new conversations. The message box follows you between dashboards. **Ask Homie** opens a draft that you can edit before sending. Use **+** for suggestions. Voice input depends on browser support and may use online speech processing.
 
+Paste a screenshot into the message box, drop images onto it or choose the paperclip. You can attach up to four images per message, with or without text. Select a preview to enlarge it or **×** to remove it. Use a model that accepts images.
+
+Each original can be up to 20 MiB. The browser prepares a still PNG or JPEG up to 2048 pixels per side and 2 MiB before upload. Redact credentials and private details first. Sending shares the images with the selected AI provider. Homie stores its copies with the conversation under `/var/lib/homie/conversations`. Deleting the conversation removes those local copies. Backups and provider records have their own retention policies.
+
 | Chat mode | What it allows |
 | --- | --- |
 | Read only | Inspect the lab and update Homie’s own notes. |

@@ -5,6 +5,7 @@ const glyphs = {
   terminal: 'M4 5l7 7-7 7m9-1h7',
   chevron: 'M9 6l6 6-6 6',
   down: 'M6 9l6 6 6-6',
+  paperclip: 'M21 11 11 21a6 6 0 0 1-8.5-8.5l10-10a4 4 0 0 1 5.7 5.7l-10 10a2 2 0 0 1-2.8-2.8l9-9',
   plus: 'M12 4v16M4 12h16',
   close: 'M6 6l12 12M18 6L6 18',
   history: 'M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2',

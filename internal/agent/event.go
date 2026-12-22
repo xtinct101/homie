@@ -16,18 +16,19 @@ import (
 // Type and ID update each other: a step starts as "running" and a later
 // event with the same ID fills in its output.
 type Event struct {
-	Seq       int64  `json:"seq,omitempty"`
-	T         int64  `json:"t"`
-	Type      string `json:"type"` // user turn text text_delta step step_delta approval question error notice
-	ID        string `json:"id,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Kind      string `json:"kind,omitempty"`  // step: read change edit web tool; approval: command edit
-	Title     string `json:"title,omitempty"` // the command, path or query
-	Detail    string `json:"detail,omitempty"`
-	Output    string `json:"output,omitempty"`
-	Status    string `json:"status,omitempty"`
-	Exit      *int   `json:"exit,omitempty"`
-	Protected string `json:"protected,omitempty"`
+	Images    []string `json:"images,omitempty"`
+	Seq       int64    `json:"seq,omitempty"`
+	T         int64    `json:"t"`
+	Type      string   `json:"type"` // user turn text text_delta step step_delta approval question error notice
+	ID        string   `json:"id,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Kind      string   `json:"kind,omitempty"`  // step: read change edit web tool; approval: command edit
+	Title     string   `json:"title,omitempty"` // the command, path or query
+	Detail    string   `json:"detail,omitempty"`
+	Output    string   `json:"output,omitempty"`
+	Status    string   `json:"status,omitempty"`
+	Exit      *int     `json:"exit,omitempty"`
+	Protected string   `json:"protected,omitempty"`
 	// Risky says why a change asks even in Auto mode.
 	Risky string `json:"risky,omitempty"`
 	// Secret says which secret file a step reads. Read only and Ask stop
@@ -70,7 +71,7 @@ type Decision struct {
 // Turn is one message and the agent's work on it.
 type Turn struct {
 	Conv *store.Conv
-	Text string
+	Message
 	// ReadOnly turns (the daily check) refuse anything that needs approval.
 	ReadOnly bool
 	Emit     func(Event)
@@ -84,7 +85,7 @@ type Turn struct {
 	Allow   func(cmd string)
 
 	steerMu sync.Mutex
-	steer   func(text string) error
+	steer   func(Message) error
 }
 
 // ErrNoSteer means the running turn can't take another message now; the
@@ -93,7 +94,7 @@ var ErrNoSteer = errors.New("the agent can't take a message right now")
 
 // SetSteer is called by a runtime while a turn can take more messages
 // (nil when it no longer can).
-func (t *Turn) SetSteer(f func(text string) error) {
+func (t *Turn) SetSteer(f func(Message) error) {
 	t.steerMu.Lock()
 	t.steer = f
 	t.steerMu.Unlock()
@@ -101,14 +102,14 @@ func (t *Turn) SetSteer(f func(text string) error) {
 
 // Steer hands a message you sent mid-turn to the running agent, like
 // typing while Codex or Claude Code is working in the desktop apps.
-func (t *Turn) Steer(text string) error {
+func (t *Turn) Steer(msg Message) error {
 	t.steerMu.Lock()
 	f := t.steer
 	t.steerMu.Unlock()
 	if f == nil {
 		return ErrNoSteer
 	}
-	return f(text)
+	return f(msg)
 }
 
 // Status is what the web app shows about a runtime.

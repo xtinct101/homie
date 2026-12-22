@@ -88,11 +88,11 @@ func (f *fakeRT) Name() string                            { return "fake" }
 func (f *fakeRT) Status(context.Context) Status           { return Status{} }
 func (f *fakeRT) Models(context.Context) ([]Model, error) { return nil, nil }
 func (f *fakeRT) Run(ctx context.Context, t *Turn) error {
-	f.got <- "run:" + t.Text
 	if f.steer {
-		t.SetSteer(func(text string) error { f.got <- "steer:" + text; return nil })
+		t.SetSteer(func(msg Message) error { f.got <- "steer:" + msg.Text; return nil })
 		defer t.SetSteer(nil)
 	}
+	f.got <- "run:" + t.Text
 	select {
 	case <-f.release:
 	case <-ctx.Done():

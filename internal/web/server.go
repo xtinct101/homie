@@ -104,6 +104,7 @@ func (s *Server) Handler() http.Handler {
 	api("POST /api/conversations/{id}/stop", s.stopConv)
 	api("POST /api/conversations/{id}/decide", s.decide)
 	api("GET /api/conversations/{id}/events", s.events)
+	api("GET /api/conversations/{id}/images/{image}", s.chatImage)
 
 	api("GET /api/lab", s.lab)
 	api("POST /api/lab/plan", s.labPlan)

@@ -13,6 +13,7 @@
 | See what changed overnight | **Alerts** shows incidents and recoveries. Connect an assistant for a daily lab check and configure optional phone notifications. |
 | Review pending image updates | **Docker → Updates** compares running images with registries. Review the proposed image, backup requirements and rollback plan, or defer the update. |
 | Ask for help in plain language | **Agent** can investigate across guests, explain its evidence and propose changes. You choose the permission mode for each conversation. |
+| Troubleshoot a screenshot | Paste an image into the message box, drag it in or select the paperclip. Review the preview and remove sensitive details before sending. |
 
 Monitoring and manual controls work without an AI account. For chat, lab discovery notes and daily AI checks, connect ChatGPT through Codex or Claude through Claude Code. You can use either or both.
 

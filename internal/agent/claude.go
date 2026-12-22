@@ -372,9 +372,9 @@ func (c *Claude) Run(ctx context.Context, t *Turn) error {
 	}
 	// Messages you send mid-turn go in as more user messages; Claude Code
 	// reads them while it works and answers each with a result.
-	t.SetSteer(func(text string) error {
+	t.SetSteer(func(msg Message) error {
 		b, _ := json.Marshal(map[string]any{"type": "user", "session_id": "", "parent_tool_use_id": nil,
-			"message": map[string]any{"role": "user", "content": text}})
+			"message": map[string]any{"role": "user", "content": msg.claudeContent(false)}})
 		wmu.Lock()
 		defer wmu.Unlock()
 		if inClosed {
@@ -389,7 +389,7 @@ func (c *Claude) Run(ctx context.Context, t *Turn) error {
 	defer t.SetSteer(nil)
 	send(map[string]any{"type": "control_request", "request_id": "init", "request": map[string]any{"subtype": "initialize", "hooks": nil}})
 	send(map[string]any{"type": "user", "session_id": "", "parent_tool_use_id": nil,
-		"message": map[string]any{"role": "user", "content": withCapabilities(t.Text)}})
+		"message": map[string]any{"role": "user", "content": t.claudeContent(true)}})
 
 	stopped := make(chan struct{})
 	go func() {
