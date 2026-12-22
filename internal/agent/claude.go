@@ -666,6 +666,9 @@ func (s *claudeTurn) permission(ctx context.Context, raw json.RawMessage) map[st
 	case "AskUserQuestion":
 		return s.question(ctx, id, input)
 	case "Read":
+		if why := s.t.Policy.OwnFile(str("file_path")); why != "" {
+			return deny("Homie refused this: " + why)
+		}
 		// Reading a secret file asks, like cat on one does.
 		if why := SecretFile(str("file_path")); why != "" {
 			ev := Event{Type: "approval", ID: "a-" + id, Kind: "command", Title: "Read " + str("file_path"), Secret: why}
@@ -675,7 +678,19 @@ func (s *claudeTurn) permission(ctx context.Context, raw json.RawMessage) map[st
 			return deny("")
 		}
 		return allow()
-	case "Glob", "Grep", "LS", "WebSearch", "WebFetch", "TodoWrite", "Skill", "Task", "Agent", "ExitPlanMode":
+	case "Grep":
+		own, secret := s.t.Policy.GrepSecret(str("path"), str("glob"), str("pattern"))
+		if own != "" {
+			return deny("Homie refused this: " + own)
+		}
+		if secret != "" {
+			ev := Event{Type: "approval", ID: "a-" + id, Kind: "command", Title: "Search " + str("path") + " for " + str("pattern"), Secret: secret}
+			if d := s.t.Ask(ctx, ev); d.Action != "approve" && d.Action != "always" {
+				return deny("")
+			}
+		}
+		return allow()
+	case "Glob", "LS", "WebSearch", "WebFetch", "TodoWrite", "Skill", "Task", "Agent", "ExitPlanMode":
 		return allow()
 	case "Bash":
 		d, kind := decideCommand(ctx, s.t, "a-"+id, str("command"), str("description"))

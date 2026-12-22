@@ -37,12 +37,24 @@ type Config struct {
 	Dismissed map[string]time.Time `json:"dismissed,omitempty"`
 	// LastCheck is the day (YYYY-MM-DD) the daily check last ran.
 	LastCheck string `json:"last_check,omitempty"`
+	// CheckFailed is set while the daily check can't start.
+	CheckFailed *CheckFailure `json:"check_failed,omitempty"`
+	// SignedOut are the checksums of session cookies that were signed out,
+	// with the time (Unix seconds) each would have expired.
+	SignedOut map[string]int64 `json:"signed_out,omitempty"`
 	// Models are the chosen model and effort per use: "codex" and "claude"
 	// for chats, "codex/deep" and "claude/deep" for studying the lab, the
 	// daily check and writing skills. Missing ones use Homie's suggestion.
 	Models map[string]ModelPref `json:"models,omitempty"`
 	// DefaultMode is the mode new conversations start in ("ask" when empty).
 	DefaultMode string `json:"default_mode,omitempty"`
+}
+
+// CheckFailure says why the daily check didn't start.
+type CheckFailure struct {
+	Day   string    `json:"day"` // the last day it was tried and reported
+	Since time.Time `json:"since"`
+	Error string    `json:"error"`
 }
 
 // ModelPref is a model and how hard it thinks.
@@ -74,6 +86,7 @@ type Conv struct {
 	Running     bool      `json:"running,omitempty"`
 	Waiting     bool      `json:"waiting,omitempty"` // an approval or question is open
 	Findings    []Finding `json:"findings,omitempty"`
+	Checked     bool      `json:"checked,omitempty"` // a check whose result was read
 }
 
 // Finding is one item a lab check reported.
@@ -171,6 +184,7 @@ func (s *Store) Config() Config {
 	defer s.mu.Unlock()
 	c := s.cfg
 	c.Models = maps.Clone(s.cfg.Models)
+	c.SignedOut = maps.Clone(s.cfg.SignedOut)
 	c.Dismissed = map[string]time.Time{}
 	for k, v := range s.cfg.Dismissed {
 		c.Dismissed[k] = v

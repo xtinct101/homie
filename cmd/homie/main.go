@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"homie/config"
 	"homie/internal/agent"
 	"homie/internal/labview"
 	"homie/internal/monitor"
@@ -156,6 +157,16 @@ func main() {
 		log.Fatal(err)
 	}
 	pol := agent.NewPolicy(*labDir, *labCfg)
+	if pol.DataDir, err = filepath.Abs(*data); err != nil {
+		log.Fatal(err)
+	}
+	edited, err := config.Refresh(pol.Home)
+	if err != nil {
+		log.Printf("refresh assistant settings: %v", err)
+	}
+	for _, f := range edited {
+		log.Printf("%s was changed by hand and is left as it is; compare it with the one in this release", f)
+	}
 	codex := agent.NewCodex(env("HOMIE_CODEX", "codex"), *labDir)
 	claude := agent.NewClaude(env("HOMIE_CLAUDE", "claude"), *labDir, func() string { return st.Config().ClaudeToken })
 	claude.SaveToken = func(tok string) error {

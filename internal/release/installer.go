@@ -211,7 +211,7 @@ func (c *Checker) runWorker(conn net.Conn, current, state, script string) error 
 // Re-read the public release list independently of the app cache. Never
 // accept a URL, filename, token or shell command from the client.
 func (c *Checker) stage(ctx context.Context, r Request, dir string) error {
-	best, err := c.lookup(ctx, "")
+	best, err := c.lookup(ctx)
 	if err != nil {
 		return err
 	}

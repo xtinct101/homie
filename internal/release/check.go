@@ -34,7 +34,6 @@ type Status struct {
 	Error         string `json:"error,omitempty"`
 	Available     bool   `json:"available"`
 	Development   bool   `json:"development"`
-	Connected     bool   `json:"connected"`
 	DeliveryError string `json:"delivery_error,omitempty"`
 }
 
@@ -64,13 +63,9 @@ func New(dir, version string) *Checker {
 			c.state.Checked = 0
 		}
 	}
-	_, err := os.Stat(c.tokenPath())
-	c.state.Connected = err == nil
 	c.compare(&c.state)
 	return c
 }
-
-func (c *Checker) tokenPath() string { return filepath.Join(c.dir, "release-token") }
 
 func (c *Checker) Status() Status {
 	c.mu.RLock()
@@ -121,9 +116,7 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
-func (c *Checker) lookup(ctx context.Context, token string) (githubRelease, error) {
-	// A list distinguishes an accessible repo without releases (200, []) from
-	// the 404 GitHub returns for a private repo without access.
+func (c *Checker) lookup(ctx context.Context) (githubRelease, error) {
 	var best githubRelease
 	for page := 1; page <= 5; page++ {
 		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=100&page=%d", repository, page)
@@ -133,9 +126,6 @@ func (c *Checker) lookup(ctx context.Context, token string) (githubRelease, erro
 		}
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("User-Agent", "Homie-release-check")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
 		res, err := c.client.Do(req)
 		if err != nil {
 			return best, errors.New("GitHub is unreachable. Check the connection and retry.")
@@ -151,9 +141,9 @@ func (c *Checker) lookup(ctx context.Context, token string) (githubRelease, erro
 				return best, errors.New("GitHub returned an invalid release list.")
 			}
 		case 401, 404:
-			return best, errors.New("GitHub could not grant access to xtinct101/homie. Check the repository and read-only token.")
+			return best, errors.New("GitHub could not find the Homie releases. Retry later.")
 		case 403, 429:
-			return best, errors.New("GitHub denied the request or reached its rate limit. Check access or retry later.")
+			return best, errors.New("GitHub denied the request or reached its rate limit. Retry later.")
 		default:
 			return best, fmt.Errorf("GitHub release check failed (HTTP %d).", res.StatusCode)
 		}
@@ -202,53 +192,25 @@ func (c *Checker) save(s cache) error {
 	return nil
 }
 
-// Check serializes scheduled and manual checks. A non-nil credential replaces
-// the saved one only after GitHub accepts it. An empty value removes access.
-func (c *Checker) Check(parent context.Context, credential *string, send func(Status) error) (Status, error) {
+// Check serializes scheduled and manual checks. Releases are public, so it
+// needs no sign-in.
+func (c *Checker) Check(parent context.Context, send func(Status) error) (Status, error) {
 	c.check.Lock()
 	defer c.check.Unlock()
 	s := c.state
-	var token string
-	if credential != nil {
-		token = strings.TrimSpace(*credential)
-		if len(token) > 512 || strings.ContainsAny(token, " \t\r\n") || (token == "" && *credential != "") {
-			return s.Status, errors.New("Enter a valid GitHub token.")
-		}
-		if token == "" {
-			if err := os.Remove(c.tokenPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return s.Status, errors.New("Could not remove the GitHub token.")
-			}
-			s = cache{Sent: s.Sent}
-			c.compare(&s)
-			return s.Status, c.save(s)
-		}
-	} else {
-		data, err := os.ReadFile(c.tokenPath())
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return s.Status, errors.New("Cannot read the saved release credential.")
-		}
-		token = strings.TrimSpace(string(data))
-	}
+	// Earlier versions could save a GitHub token here. Nothing reads it now.
+	os.Remove(filepath.Join(c.dir, "release-token"))
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
-	best, err := c.lookup(ctx, token)
+	best, err := c.lookup(ctx)
 	if parent.Err() != nil {
 		return s.Status, parent.Err()
 	}
 	s.Checked = time.Now().UnixMilli()
 	if err != nil {
-		if credential != nil {
-			return c.Status(), err
-		}
 		s.Error = err.Error()
 		return s.Status, c.save(s)
 	}
-	if credential != nil {
-		if err := writePrivate(c.tokenPath(), []byte(token)); err != nil {
-			return c.Status(), errors.New("Could not save the GitHub token.")
-		}
-	}
-	s.Connected = token != ""
 	s.Error = ""
 	s.DeliveryError = ""
 	s.Successful = s.Checked
