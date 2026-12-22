@@ -57,7 +57,3 @@ This restores the programs only. If a release changed stored data, restore your 
 ## Turn off in-app updates
 
 In the Homie LXC, as root, run `systemctl disable --now homie-updater.socket`. Homie still tells you about new releases. A manual update turns the button back on.
-
-## Private forks
-
-The **Connect private repository** option stores a GitHub token for reading release details from a private copy of `xtinct101/homie`. Most people can ignore it, since public releases need no token.

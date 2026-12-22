@@ -131,6 +131,6 @@ rm /etc/sudoers.d/homie-agent
 userdel -r homie-agent
 ```
 
-If you signed in to an AI account or added a GitHub token, revoke those with the provider as well.
+If you signed in to an AI account, revoke that access with the provider as well.
 
 Homie doesn't remove what past actions left in your guests: update backups in `/var/backups/homie`, `homie-rollback` images, `.bak` copies beside Compose files, and Proxmox snapshots named `homie-…`.
