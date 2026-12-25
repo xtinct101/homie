@@ -37,10 +37,11 @@ SUDO_TOOLS = {"pct", "qm", "pvesh", "pvesm", "journalctl"}
 BLOCKED = [
     (r"--remove-orphans", "never use --remove-orphans: stacks share projects through include: files"),
     (r"\b(pct|qm)\s+destroy\b", "deleting a guest is not allowed from Homie; do it in the Proxmox UI"),
+    (r"\bpvesh\s+delete\s[^\n]*/(lxc|qemu)/\d+/?(\s|$)", "deleting a guest is not allowed from Homie; do it in the Proxmox UI"),
     (r"\bdocker\s+system\s+prune\b[^\n]*--volumes", "pruning volumes deletes data"),
-    (r"\b(docker\s+volume\s+(rm|prune)|docker\s+compose\b[^\n]*\bdown\b[^\n]*(-v\b|--volumes))",
+    (r"\b(docker\s+volume\s+(rm|remove|prune)|docker\s+compose\b[^\n]*\bdown\b[^\n]*(\s-\w*v\w*\b|--volumes))",
      "removing Docker volumes deletes data; back it up and ask the user to do it"),
-    (r"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(-[a-zA-Z]*\s+)*/+(\s|$|\*)", "rm -r on / is never allowed"),
+    (r"\brm\b(?=[^\n;|&]*\s(-[a-zA-Z]*[rR]|--rec))[^\n;|&]*\s/+\.?(\s|$|\*)", "rm -r on / is never allowed"),
     (r"\b(mkfs(\.\w+)?|wipefs|zpool\s+destroy|zfs\s+destroy|lvremove|vgremove|pvremove)\b",
      "destroying disks, pools or volumes is not allowed from Homie"),
     (r"\b(dd)\b[^\n]*\bof=/dev/", "writing raw devices is not allowed"),
@@ -79,6 +80,32 @@ def _first_word(args, takes_value=()):
     return None, None
 
 
+# Options that take no value and may come before a subcommand.
+LEAD_FLAGS = {"-a", "-n", "-j", "-l", "-q", "-nn", "-nna", "-an", "-D", "--all", "--no-pager", "--no-legend", "--full", "--quiet",
+              "--plain", "--failed", "--user", "--system", "--debug", "--tls", "--tlsverify", "--compatibility", "--dry-run",
+              "--verbose", "--all-resources"}
+
+
+def _sub(args, takes_value=()):
+    """The subcommand and its position. An option this doesn't know could take
+    the next word as its value and hide the real subcommand, so it gives up."""
+    skip = False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+        elif a in takes_value:
+            skip = True
+        elif not a.startswith("-"):
+            return i, a
+        elif a not in LEAD_FLAGS and not (a.startswith("--") and "=" in a):
+            return i, a
+    return None, None
+
+
+CTL_VALUE_FLAGS = {"-t", "--type", "--state", "-p", "--property", "-P", "-H", "--host", "-M", "--machine", "-s", "--signal",
+                   "-n", "--lines", "-o", "--output", "-i", "--interface"}
+DOCKER_VALUE_FLAGS = {"-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"}
+
 PLAIN = {
     "cat", "ls", "head", "tail", "wc", "stat", "df", "du", "free", "uptime", "uname", "hostname",
     "id", "whoami", "ps", "ss", "lsblk", "findmnt", "date", "grep", "egrep", "fgrep", "zgrep", "zcat",
@@ -105,6 +132,116 @@ QM_RO = {"list", "config", "status", "listsnapshot", "pending", "showcmd"}
 QM_GUEST_RO = {"info", "ping", "get-osinfo", "network-get-interfaces", "get-fsinfo", "get-host-name", "get-time", "get-timezone", "get-users", "get-vcpus", "get-memory-blocks"}
 
 
+def _plain_reason(cmd, args):
+    """Why a normally harmless command changes something here, or None."""
+    bad = f"that {cmd} option changes something"
+    if cmd == "date":
+        prev = ""
+        for a in args:
+            if a.startswith("--s") or (a.startswith("-") and not a.startswith(("--", "-I", "-d")) and "s" in a):
+                return bad
+            if not a.startswith(("-", "+")) and not (prev in ("-d", "--date", "-r", "--reference", "-f", "--file") or prev.endswith("ud")):
+                return bad
+            prev = a
+    elif cmd == "hostname":
+        if any(not a.startswith("-") or a.startswith(("--file", "--boot")) for a in args) or _has(args, "-F", "-b"):
+            return "setting the hostname is a change"
+    elif cmd == "tree":
+        if _has(args, "-o", "--output"):
+            return bad
+    elif cmd == "file":
+        if _has(args, "-C") or any(a.startswith("--comp") for a in args):
+            return bad
+    elif cmd == "ss":
+        if _has(args, "-K", "-D") or any(a.startswith(("--kill", "--diag")) for a in args):
+            return bad
+    elif cmd == "sensors":
+        if _has(args, "-s") or any(a.startswith("--s") for a in args):
+            return bad
+    return None
+
+
+CURL_PLAIN = set("sSfLkiIv46gGN#")
+CURL_VALUE = set("mHAewruXo")
+CURL_LONG = {
+    "--silent", "--show-error", "--fail", "--fail-with-body", "--location", "--insecure", "--include", "--head", "--verbose",
+    "--compressed", "--globoff", "--no-buffer", "--ipv4", "--ipv6", "--http1.1", "--http2", "--no-progress-meter", "--path-as-is", "--get",
+}
+CURL_LONG_VALUE = {
+    "--max-time", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time", "--header", "--user-agent", "--referer",
+    "--write-out", "--range", "--resolve", "--cacert", "--user", "--max-redirs", "--request", "--output", "--url",
+}
+
+
+def _curl_reason(args):
+    """curl may only fetch. Options that aren't known to be safe need approval."""
+    why = "curl that sends data, writes files or uses an unusual option is not read-only"
+
+    def url_ok(u):
+        return "://" not in u or u.lower().startswith(("http://", "https://"))
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        name = val = ""
+        if not a.startswith("-") or a == "-":
+            if not url_ok(a):
+                return why
+            continue
+        if a.startswith("--"):
+            if a in CURL_LONG:
+                continue
+            if a not in CURL_LONG_VALUE:
+                return why
+            name = a
+        else:
+            for j, c in enumerate(a[1:], 1):
+                if c in CURL_VALUE:
+                    name, val = "-" + c, a[j + 1:]
+                    break
+                if c not in CURL_PLAIN:
+                    return why
+            if not name:
+                continue
+        if not val:
+            if i >= len(args):
+                return why
+            val = args[i]
+            i += 1
+        if name in ("-X", "--request"):
+            if val not in ("GET", "HEAD"):
+                return why
+        elif name in ("-o", "--output"):
+            if val != "/dev/null":
+                return why
+        elif name == "--url":
+            if not url_ok(val):
+                return why
+        elif val.startswith("@") or "%output" in val:
+            return why
+    return None
+
+
+def _ip_reason(args):
+    """ip accepts shortened words, so only the known read words count."""
+    words, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a == "-b" or a.startswith(("-ba", "-fo")):
+            return "ip -batch can change networking"
+        elif a in ("-f", "-family", "-n", "-netns"):
+            skip = True
+        elif not a.startswith("-"):
+            words.append(a)
+    if len(words) < 2:
+        return "ip monitor never ends" if words == ["monitor"] else None
+    if words[1] in ("show", "sh", "list", "ls", "lst", "get") or (words[1] == "s" and "address".startswith(words[0])):
+        return None
+    return f"ip {words[0]} {words[1]} is not read-only"
+
+
 def read_only_reason(argv):
     """Return None when argv is read-only, else why it is not."""
     if not argv:
@@ -116,13 +253,14 @@ def read_only_reason(argv):
     if cmd in PLAIN:
         if cmd == "tail" and _has(args, "-f", "-F", "--follow"):
             return "tail -f never ends; use tail -n"
-        return None
+        return _plain_reason(cmd, args)
     if cmd == "find":
         if _has(args, "-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"):
             return "find with -exec/-delete/-fprint can change things"
         return None
     if cmd == "journalctl":
-        if _has(args, "--vacuum-size", "--vacuum-time", "--vacuum-files", "--rotate", "--flush", "--sync", "--relinquish-var", "--setup-keys", "-f", "--follow"):
+        if _has(args, "--vacuum-size", "--vacuum-time", "--vacuum-files", "--rotate", "--flush", "--sync", "--relinquish-var", "--setup-keys", "-f", "--follow") \
+                or any(a.startswith(("--vac", "--rot", "--fl", "--sy", "--rel", "--set", "--up", "--fo")) or (a.startswith("--cursor-") and a != "--cursor-") for a in args):
             return "that journalctl option changes the journal or never ends"
         return None
     if cmd == "dmesg":
@@ -134,16 +272,16 @@ def read_only_reason(argv):
     if cmd == "ping":
         return None if _has(args, "-c") else "ping needs -c"
     if cmd in ("ip",):
-        if any(a in ("set", "add", "del", "delete", "flush", "change", "replace", "append", "exec", "netns") for a in args):
-            return "ip with set/add/del/flush changes networking"
-        return None
+        return _ip_reason(args)
     if cmd == "systemctl":
-        _, sub = _first_word(args)
+        _, sub = _sub(args, CTL_VALUE_FLAGS)
         if sub is None and _has(args, "--failed"):
             return None
         return None if sub in SYSTEMCTL_RO else f"systemctl {sub} is not read-only"
     if cmd in ("apt", "apt-cache"):
-        _, sub = _first_word(args)
+        if _has(args, "-o", "-c") or any(a.startswith(("--opt", "--conf")) for a in args):
+            return "apt options that change its settings are not read-only"
+        _, sub = _sub(args)
         return None if sub in ("list", "policy", "show", "search", "depends", "rdepends", "showpkg", "madison") else f"{cmd} {sub} is not read-only"
     if cmd == "dpkg":
         return None if args and args[0] in ("-l", "--list", "-L", "--listfiles", "-s", "--status", "-S", "--search", "--print-architecture", "--get-selections") else "only dpkg -l/-L/-s/-S"
@@ -152,48 +290,57 @@ def read_only_reason(argv):
     if cmd == "ufw":
         return None if args[:1] == ["status"] or args[:2] == ["show", "raw"] else "only ufw status"
     if cmd in ("iptables", "ip6tables", "iptables-save", "ip6tables-save"):
+        if any(a.startswith("--") and a.split("=")[0] not in ("--list", "--list-rules", "--numeric", "--verbose", "--exact", "--line-numbers", "--table", "--wait", "--counters")
+               for a in args) or _has(args, "-M"):
+            return "that iptables option is not read-only"
         if cmd.endswith("-save"):
-            return None
+            return "iptables-save -f writes a file" if _has(args, "-f") else None
         if _has(args, "-A", "-D", "-I", "-R", "-F", "-X", "-P", "-N", "-E", "-Z", "--append", "--delete", "--insert", "--replace", "--flush", "--delete-chain", "--policy", "--new-chain", "--rename-chain", "--zero"):
             return "that iptables option changes the firewall"
         return None
     if cmd == "nft":
-        _, sub = _first_word(args)
+        _, sub = _sub(args)
+        if any(";" in a or "\n" in a for a in args) or _has(args, "-f", "-i", "-I", "-D") or any(a.startswith(("--f", "--i", "--de")) for a in args):
+            return "only a single nft list"
         return None if sub == "list" else "only nft list"
     if cmd == "smartctl":
         if _has(args, "-s", "--smart", "-o", "--offlineauto", "-S", "--saveauto", "-t", "--test", "-X", "--abort", "--set"):
             return "that smartctl option changes the disk"
+        if any(a.startswith("--") and a.split("=")[0] not in ("--all", "--xall", "--info", "--identify", "--health", "--capabilities", "--attributes", "--log",
+               "--scan", "--scan-open", "--json", "--device", "--nocheck", "--format", "--tolerance", "--quietmode", "--badsum", "--version", "--help") for a in args):
+            return "that smartctl option is not on the read-only list"
         return None
     if cmd == "zpool":
-        _, sub = _first_word(args)
+        _, sub = _sub(args)
+        if _has(args, "-c"):
+            return "zpool -c runs a script or clears events"
         return None if sub in ("list", "status", "get", "iostat", "history", "events") else f"zpool {sub} is not read-only"
     if cmd == "zfs":
-        _, sub = _first_word(args)
+        _, sub = _sub(args)
         return None if sub in ("list", "get") else f"zfs {sub} is not read-only"
     if cmd == "pvesm":
-        _, sub = _first_word(args)
+        _, sub = _sub(args)
         return None if sub in ("status", "list", "path") else f"pvesm {sub} is not read-only"
     if cmd == "pvesh":
-        _, sub = _first_word(args)
+        _, sub = _sub(args)
         return None if sub in ("get", "ls", "usage") else "only pvesh get/ls"
     if cmd == "pct":
-        _, sub = _first_word(args)
+        _, sub = _sub(args)
         return None if sub in PCT_RO else f"pct {sub} is not read-only"
     if cmd == "qm":
-        i, sub = _first_word(args)
+        i, sub = _sub(args)
         if sub in QM_RO:
             return None
         if sub == "guest" and len(args) > i + 3 and args[i + 1] == "cmd" and args[i + 3] in QM_GUEST_RO:
             return None
         return f"qm {sub} is not read-only"
     if cmd in ("timedatectl", "hostnamectl", "resolvectl", "loginctl", "networkctl"):
-        _, sub = _first_word(args)
+        _, sub = _sub(args, CTL_VALUE_FLAGS)
+        if sub == "dns" and len([a for a in args if not a.startswith("-")]) > 2:
+            return "that sets DNS servers"
         return None if sub in (None, "status", "show", "list", "list-sessions", "list-users", "dns", "query", "statistics") else f"{cmd} {sub} is not read-only"
     if cmd == "curl":
-        if _has(args, "-X", "--request", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json",
-                "-F", "--form", "-T", "--upload-file", "-o", "--output", "-O", "--remote-name", "-K", "--config", "-c", "--cookie-jar"):
-            return "curl that sends data or writes files is not read-only"
-        return None
+        return _curl_reason(args)
     if cmd == "docker":
         return _docker_reason(args)
     if cmd == "docker-compose":
@@ -202,7 +349,7 @@ def read_only_reason(argv):
 
 
 def _docker_reason(args):
-    i, sub = _first_word(args, takes_value={"-H", "--host", "--context", "-c", "--config", "-l", "--log-level"})
+    i, sub = _sub(args, DOCKER_VALUE_FLAGS)
     if sub is None:
         return "no docker subcommand"
     rest = args[i + 1:]
@@ -212,13 +359,17 @@ def _docker_reason(args):
         return "docker logs -f never ends; use --tail"
     if sub == "stats" and not _has(rest, "--no-stream"):
         return "docker stats needs --no-stream"
+    if sub == "inspect":
+        return _inspect_reason(rest)
     if sub in DOCKER_RO:
         return None
     if sub in DOCKER_GROUP_RO:
-        _, sub2 = _first_word(rest)
+        _, sub2 = _sub(rest)
         if sub2 in DOCKER_GROUP_RO[sub]:
             if sub2 in ("logs",) and _has(rest, "-f", "--follow"):
                 return "logs -f never ends; use --tail"
+            if sub == "container" and sub2 == "inspect":
+                return _inspect_reason(rest)
             if sub2 == "stats" and not _has(rest, "--no-stream"):
                 return "stats needs --no-stream"
             return None
@@ -227,17 +378,201 @@ def _docker_reason(args):
 
 
 def _compose_reason(args):
-    i, sub = _first_word(args, takes_value=COMPOSE_VALUE_FLAGS)
+    i, sub = _sub(args, COMPOSE_VALUE_FLAGS)
     if sub not in COMPOSE_RO:
         return f"docker compose {sub} is not read-only"
     if sub == "logs" and _has(args[i + 1:], "-f", "--follow"):
         return "compose logs -f never ends; use --tail"
+    if sub == "config":
+        if _has(args[i + 1:], "-o", "--output"):
+            return "compose config -o writes a file"
+        if _has(args[i + 1:], "--environment"):
+            return "that prints passwords; use `lab run` so the user can approve it"
     return None
+
+
+# These parts of a docker inspect template print the container's environment.
+FORMAT_ENV = re.compile(r"\.Env\b|\.Config\s*[})|]|(\{\{|\s|\()[.$]\s*[})|]|\bindex\b")
+
+
+def _inspect_format(args):
+    """The --format value of docker inspect, or None."""
+    for i, a in enumerate(args):
+        if a.startswith("--format="):
+            return a[9:]
+        if a in ("-f", "--format"):
+            return args[i + 1] if i + 1 < len(args) else ""
+        if a.startswith("-f") and not a.startswith("--"):
+            return a[2:].lstrip("=")
+    return None
+
+
+def _inspect_reason(args):
+    fmt = _inspect_format(args)
+    if fmt is not None and (fmt == "json" or FORMAT_ENV.search(fmt)):
+        return "that prints the container's environment, which may hold passwords; leave --format out to get it with the values hidden"
+    return None
+
+
+# ---------------------------------------------------------------- hiding passwords in reads
+
+HIDDEN = "[hidden]"
+PLAIN_ENV = re.compile(r"(TZ|PUID|PGID|UMASK(_SET)?|PATH|HOME|HOSTNAME|LANG|LANGUAGE|LC_\w+|TERM|NODE_ENV|LOG_?LEVEL|DEBUG|(\w+_)?(PORT|VERSION))")
+SECRET_NAME = r"[\w.-]*(?:pass|secret|token|api_?-?key|private_?-?key|credential|auth)[\w.-]*"
+SECRET_TEXT = [
+    (re.compile(rf"(?i)({SECRET_NAME}\s*[=:]\s*)(?!\s*$)[^\s,;&'\"]+"), r"\1" + HIDDEN),
+    (re.compile(rf"(?i)(--?{SECRET_NAME}\s+)[^\s'\"-][^\s'\"]*"), r"\1" + HIDDEN),
+    (re.compile(r"(\w+://[^\s:/@]*:)[^\s@/]+@"), r"\1" + HIDDEN + "@"),
+]
+SECRET_GLOBS = ["*.env", "*.env.*", "*secret*", "*.key", "*.pem", "*.p12", "*.pfx", "*.kdbx", "id_rsa*", "id_ed25519*", "id_ecdsa*",
+                ".htpasswd", "acme.json", "shadow*", "gshadow*", "credentials*", "*token*", "*passwd*", "*password*", "auth.json", "environ",
+                ".netrc", ".pgpass"]
+
+
+def hide_text(text):
+    for pattern, new in SECRET_TEXT:
+        text = pattern.sub(new, text)
+    return text
+
+
+def hide_env(env):
+    """Hide the values of an environment, given as a list or a mapping."""
+    if isinstance(env, dict):
+        return {k: v if v is None or PLAIN_ENV.fullmatch(k) else HIDDEN for k, v in env.items()}
+    out = []
+    for item in env if isinstance(env, list) else []:
+        name, eq, _ = str(item).partition("=")
+        out.append(item if not eq or PLAIN_ENV.fullmatch(name) else f"{name}={HIDDEN}")
+    return out
+
+
+def hide_words(words):
+    """Hide passwords in a command's arguments, also after --password."""
+    out, after = [], False
+    for w in words:
+        w = str(w)
+        out.append(HIDDEN if after and not w.startswith("-") else hide_text(w))
+        after = re.fullmatch(rf"(?i)--?{SECRET_NAME}", w) is not None
+    return out
+
+
+def hide_json(value, key=""):
+    low = key.lower()
+    if low in ("env", "environment") or low == "args" and isinstance(value, dict):
+        return hide_env(value)
+    if low == "content" and isinstance(value, str):
+        return HIDDEN
+    if isinstance(value, dict):
+        return {k: HIDDEN if isinstance(v, str) and re.fullmatch(rf"(?i){SECRET_NAME}", k) else hide_json(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        if all(isinstance(v, str) for v in value):
+            return hide_words(value)
+        return [hide_json(v) for v in value]
+    return hide_text(value) if isinstance(value, str) else value
+
+
+def hide_yaml(text):
+    """Hide environment, build argument and file content values in the YAML
+    docker compose config prints."""
+    out, block, child = [], None, None
+    for line in text.splitlines():
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None and line.strip():
+            if indent > block or indent == block and line.lstrip().startswith("- "):
+                child = indent if child is None else child
+                if indent != child:
+                    continue  # more lines of a hidden value
+                body = line.strip()
+                dash = "- " if body.startswith("- ") else ""
+                body = body[len(dash):].strip("\"'")
+                m = re.match(r"([\w.-]+)[\"']?\s*(=|:)\s*(.*)", body)
+                if not m:
+                    out.append(" " * indent + dash + (body if re.fullmatch(r"[\w.-]+:?", body) else HIDDEN))
+                elif PLAIN_ENV.fullmatch(m[1]) or m[3] in ("", "null"):
+                    out.append(line)
+                else:
+                    sep = ": " if m[2] == ":" else "="
+                    out.append(f"{' ' * indent}{dash}{m[1]}{sep}{HIDDEN if dash else repr(HIDDEN)}")
+                continue
+            block = child = None
+        elif block is not None:
+            continue
+        m = re.match(r"\s*(?:- )?(environment|args|content):\s*(.*)$", line)
+        if m and m[1] == "content":
+            out.append(line[:line.index("content:")] + f"content: '{HIDDEN}'")
+            block, child = indent, 10 ** 6
+            continue
+        if m and not m[2]:
+            block, child = indent, None
+        out.append(hide_text(line))
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+def hide_inspect(text):
+    try:
+        return json.dumps(hide_json(json.loads(text)), indent=4) + "\n"
+    except ValueError:
+        if text.strip() in ("", "[]"):
+            return text
+        return "lab: the output could hold passwords and couldn't be checked, so it isn't shown\n"
+
+
+def hide_config(text):
+    if text.lstrip().startswith("{"):
+        return hide_inspect(text)
+    return hide_yaml(text)
+
+
+def read_filter(argv):
+    """The function that hides passwords in what argv prints, or None."""
+    cmd, args = os.path.basename(argv[0]), argv[1:]
+    if cmd == "docker":
+        i, sub = _sub(args, DOCKER_VALUE_FLAGS)
+        rest = args[i + 1:]
+        if sub == "inspect" or sub == "container" and _sub(rest)[1] == "inspect":
+            return hide_inspect if _inspect_format(rest) is None else None
+        if sub != "compose":
+            return None
+        args = rest
+    elif cmd != "docker-compose":
+        return None
+    i, sub = _sub(args, COMPOSE_VALUE_FLAGS)
+    if sub != "config" or _has(args[i + 1:], "--services", "--images", "--volumes", "--profiles", "--networks", "--hash", "-q", "--quiet"):
+        return None
+    return hide_config
+
+
+def skip_secret_files(argv):
+    """Make a search through whole folders skip files that hold passwords."""
+    cmd, args = os.path.basename(argv[0]), argv[1:]
+    if cmd not in ("grep", "egrep", "fgrep", "diff"):
+        return argv
+    if not (_has(args, "-r", "-R") or any(a.startswith(("--rec", "--deref")) or a.endswith("recurse") for a in args)):
+        return argv
+    at = argv.index("--") if "--" in argv else len(argv)
+    skip = [f"--exclude={g}" for g in SECRET_GLOBS]
+    if cmd != "diff":
+        skip += ["--exclude-dir=secrets", "--exclude-dir=secret", "--exclude-dir=.ssh"]
+    return argv[:at] + skip + argv[at:]
 
 
 # ---------------------------------------------------------------- blocked + protected
 
+DOCKER_GLOBALS = re.compile(r"\bdocker(\s+-\S+(\s+[^-\s]\S*)?)+\s+(compose|volume|system|container|image|network|rm|rmi|kill|exec)\b")
+
+
+def same_docker(text):
+    """Make docker's spellings alike: docker-compose, docker -H x compose."""
+    return DOCKER_GLOBALS.sub(r"docker \3", text.replace("docker-compose", "docker compose"))
+
+
+def plain_text(text):
+    """A script without the quotes and backslashes a shell would remove."""
+    return re.sub(r"\\\n", " ", text).replace("\\", "").replace("'", "").replace('"', "")
+
+
 def blocked_reason(text):
+    text = "\n".join((same_docker(text), same_docker(plain_text(text))))
     for pattern, reason in BLOCKED:
         if re.search(pattern, text):
             return reason
@@ -249,6 +584,137 @@ def protected_hit(text, names):
     for n in names:
         if n and n.lower() in low:
             return n
+    return None
+
+
+GUEST_VERB = re.compile(r"\b(pct|qm)\s+([a-z][a-z-]*)(?:\s+([^\s;|&)]+))?")
+HARMLESS = PCT_RO | QM_RO | {"snapshot", "delsnapshot", "help", "guest"}
+WHOLE_NODE = re.compile(r"\b(stopall|startall|migrateall|suspendall|reboot|shutdown|poweroff|halt|pve-guests|kexec)\b")
+WHOLE_GUEST = re.compile(r"\b(reboot|shutdown|poweroff|halt|kexec)\b|\binit\s+[06]\b"
+                         r"|\b(systemctl|service)\b[^\n;|&]*\b(docker|containerd)\b|\b(pkill|killall)\b[^\n;|&]*\b(dockerd|containerd)")
+DOCKER_CHANGE = re.compile(r"\bdocker\s+(container\s+)?(stop|restart|rm|kill|pause|unpause|update|rename|start|exec|cp|commit|system|network)\b")
+COMPOSE_CHANGE = re.compile(r"\bdocker\s+compose\b([^\n;|&]*?)\s(up|down|stop|restart|start|rm|kill|pause|unpause|create|exec|run|scale|watch)\b([^\n;|&]*)")
+COMPOSE_WORD_FLAGS = {"-t", "--timeout", "--scale", "--pull", "--wait-timeout", "--exit-code-from", "--attach", "--no-attach", "-s", "--signal", "--rmi"}
+CONTAINERS = ["docker", "ps", "-a", "--no-trunc", "--format",
+              '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}'
+              '\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Label "com.docker.compose.project.config_files"}}']
+
+
+def has_id(text, vmid):
+    return re.search(rf"(?<![\d.]){int(vmid)}(?!\d)", text) is not None
+
+
+def is_protected(g, names):
+    return any(n and (n == str(g["vmid"]) or n.lower() in g["name"].lower()) for n in names)
+
+
+def protected_containers(cfg, g):
+    """The protected containers on a guest, or a LabError when it can't tell."""
+    if g["status"] not in ("running", ""):
+        return []
+    r = ssh(cfg, remote_command(cfg, g, CONTAINERS), capture=True)
+    out, err = r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+    code = r.returncode
+    if g["type"] == "qemu" and code == 0:
+        try:
+            data = json.loads(out)
+            code, out, err = int(data.get("exitcode", 0)), data.get("out-data", ""), data.get("err-data", "")
+        except ValueError:
+            code, err = 1, "unreadable answer"
+    if code != 0:
+        # No Docker, no guest agent or a stopped guest: no containers to find.
+        if re.search(r"(?i)not found|no such file|failed to exec|guest agent is not running|no QEMU guest agent|not running", err):
+            return []
+        raise LabError(f"can't check {g['name']} for protected containers: {err.strip()[:200]}")
+    found = []
+    for line in out.splitlines():
+        f = (line.split("\t") + [""] * 6)[:6]
+        if protected_hit(" ".join(f[1:4]), cfg["protected"]):
+            found.append({"id": f[0], "name": f[1], "project": f[2], "service": f[3], "paths": [x for x in [f[4], *f[5].split(",")] if x]})
+    return found
+
+
+def _compose_services(rest):
+    """The service names after a compose verb; None when they can't be read."""
+    out, skip = [], False
+    for w in rest.split():
+        if skip:
+            skip = False
+        elif w in COMPOSE_WORD_FLAGS:
+            skip = True
+        elif "$" in w or "`" in w:
+            return None
+        elif re.match(r"\d?>|<", w):
+            break
+        elif not w.startswith("-"):
+            out.append(w)
+    return out
+
+
+def container_hit(text, containers):
+    """The protected container a docker command in text touches, or None."""
+    if not containers:
+        return None
+    if WHOLE_GUEST.search(text):
+        return containers[0]["name"]
+    if DOCKER_CHANGE.search(text) or re.search(r"\bdocker\b[^\n]*\bprune\b", text):
+        if re.search(r"\$|`|\bxargs\b", text):
+            return containers[0]["name"]  # which containers can't be read from the text
+        for w in re.findall(r"(?<![\w.-])[0-9a-f]{1,64}(?![\w.-])", text):
+            for c in containers:
+                if c["id"].startswith(w):
+                    return c["name"]
+    for before, verb, rest in COMPOSE_CHANGE.findall(text):
+        services = _compose_services(rest)
+        if verb in ("exec", "run") and services:
+            services = services[:1]
+        for c in containers:
+            if services and c["service"] not in services and c["name"] not in services:
+                continue
+            m = re.search(r"(?:-p|--project-name)[= ]\s*(\S+)", before)
+            if m and "$" not in m[1]:
+                if m[1] == c["project"]:
+                    return c["name"]
+                continue
+            if any(p in text for p in c["paths"]) or not re.search(r"(^|[\s=])/\w", text) or "$" in text:
+                return c["name"]
+    return None
+
+
+def protected_target(cfg, g, text):
+    """The protected guest or container a change touches when its name isn't in
+    the text: by guest number, container ID or everything at once."""
+    names = [n for n in cfg["protected"] if n]
+    if not names:
+        return None
+    text = same_docker(plain_text(text))
+    if g["type"] != "node":
+        if is_protected(g, names):
+            return g["name"]
+        if not (WHOLE_GUEST.search(text) or re.search(r"\bdocker\b", text)):
+            return None
+        return container_hit(text, protected_containers(cfg, g))
+    # Snapshots and reads don't touch what runs.
+    calls = GUEST_VERB.findall(text)
+    rest = GUEST_VERB.sub(lambda m: "" if m[2] in HARMLESS else m[0], text)
+    if calls and all(verb in HARMLESS for _, verb, _ in calls) and not re.search(r"[;|&\n]|\bpvesh\b", rest):
+        return None
+    everyone = guests(cfg, fresh=True)
+    guarded = [x for x in everyone if is_protected(x, names)]
+    for x in guarded:
+        if has_id(rest, x["vmid"]) or x["name"] and x["name"] in rest:
+            return x["name"]
+    unclear = WHOLE_NODE.search(re.sub(r"\b(pct|qm)\s+(shutdown|reboot)\s+\d+|/status/(shutdown|reboot)\b", "", rest)) or any(
+        verb not in HARMLESS and not arg.isdigit() and not arg.startswith("-") for _, verb, arg in calls) or (
+        re.search(r"\bpvesh\s+(create|set|delete)\b", rest) and re.search(r"[$`*]", rest))
+    if unclear and guarded:
+        return guarded[0]["name"]
+    stops = re.search(r"\b(stop|shutdown|reboot|suspend|rollback|restore|migrate|set|resize|reset|stopall|move[-_]\w+)\b", rest)
+    for x in everyone:
+        if stops and (unclear or has_id(rest, x["vmid"])):
+            found = protected_containers(cfg, x)
+            if found:
+                return found[0]["name"]
     return None
 
 
@@ -320,8 +786,14 @@ def remote_command(cfg, g, argv, stdin=False):
     raise LabError(f"unknown guest type {g['type']}")
 
 
-def execute(cfg, g, argv, stdin=None):
+def execute(cfg, g, argv, stdin=None, clean=None):
+    """Run argv on a guest. clean changes the output before it is shown."""
     remote = remote_command(cfg, g, argv, stdin is not None)
+    if g["type"] != "qemu" and clean:
+        r = ssh(cfg, remote, stdin=stdin, capture=True)
+        sys.stdout.write(clean(r.stdout.decode(errors="replace")))
+        sys.stderr.write(hide_text(r.stderr.decode(errors="replace")))
+        return r.returncode
     if g["type"] != "qemu":
         return ssh(cfg, remote, stdin=stdin).returncode
     r = ssh(cfg, remote, stdin=stdin, capture=True)
@@ -334,9 +806,10 @@ def execute(cfg, g, argv, stdin=None):
     try:
         out = json.loads(r.stdout)
     except ValueError:
-        sys.stdout.write(r.stdout.decode(errors="replace"))
+        text = r.stdout.decode(errors="replace")
+        sys.stdout.write(clean(text) if clean else text)
         return 0
-    sys.stdout.write(out.get("out-data", ""))
+    sys.stdout.write(clean(out.get("out-data", "")) if clean else out.get("out-data", ""))
     sys.stderr.write(out.get("err-data", ""))
     if out.get("out-truncated") or out.get("err-truncated"):
         sys.stderr.write("\n[output truncated by the guest agent]\n")
@@ -441,7 +914,7 @@ def main(argv):
         why = read_only_reason(cmd)
         if why:
             raise LabError(f"not read-only: {why}")
-        return execute(cfg, resolve(cfg, head[0]), cmd)
+        return execute(cfg, resolve(cfg, head[0]), skip_secret_files(cmd), clean=read_filter(cmd))
 
     if sub in ("run", "sh", "put"):
         pass_stdin = sub == "sh" and rest[:1] == ["--stdin"]
@@ -465,7 +938,11 @@ def main(argv):
         if why:
             raise LabError(f"refused: {why}")
         g = resolve(cfg, target)
-        hit = protected_hit(" ".join([text, g.get("name", "")]), cfg["protected"])
+        if g["type"] == "node" and re.search(r"\bpct\s+(exec|enter)\b|\bqm\s+guest\s+exec\b", plain_text(text)):
+            raise LabError("refused: name the guest instead of going through the node: lab run <guest> -- <command>")
+        hit = protected_hit(" ".join([text, plain_text(text), g.get("name", "")]), cfg["protected"])
+        if not hit and not protected_ok and sub != "put":
+            hit = protected_target(cfg, g, text)
         if hit and not protected_ok:
             raise LabError(f"{hit!r} is protected. Explain the risk to the user, then rerun as `lab {sub} --protected ...` so they approve it knowingly")
         if sub == "put":

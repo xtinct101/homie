@@ -40,7 +40,8 @@ Update the docs when behavior changes. Never include real hostnames, addresses o
 | --- | --- |
 | `cmd/homie` | Command line and startup |
 | `internal/web` | API, sign-in, background jobs, update policy. The web app is in `static/`. |
-| `internal/agent` | Codex and Claude Code, chats, and permission checks in `policy.go` |
+| `internal/agent` | Codex and Claude Code, chats, and permission checks in `policy.go` and `guard.go` |
+| `config` | Settings Homie installs for Codex and Claude Code |
 | `internal/labview` | Guest and container inventory, dashboard actions, Docker updates |
 | `internal/monitor` | History and alert rules |
 | `internal/registry` | Image registry client and version comparison |
@@ -52,7 +53,9 @@ Update the docs when behavior changes. Never include real hostnames, addresses o
 | `install.sh`, `guest-setup.sh` | Installer: the node half and the LXC half |
 | `release` | Packaging and update scripts |
 
-Blocked commands are listed in both `bin/lab` and `internal/agent/policy.go`. Change them together.
+Blocked commands are listed in both `bin/lab` and `internal/agent/policy.go`. Change them together, and add a case to `tests/policy_cases.json`, which tests both.
+
+If you change a settings file in `config`, add the checksum of the version you replace to `config/config.go`. Otherwise existing installations won't get the new one.
 
 ## Build an installer
 

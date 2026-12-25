@@ -696,7 +696,7 @@ async function confirmRun(action, after) {
       approve.disabled = true;
       check.onchange = () => { approve.disabled = !check.checked; };
       box.insertBefore(h('label', { class: 'row update-ack' }, check, h('span', { class: 'small' },
-        plan.update.mounts?.length ? 'These directories are dedicated to this service. I have covered external data and reviewed manual recovery.'
+        plan.update.mounts?.length ? 'If the checks fail, Homie may restore this service’s data from just before the update. I have covered anything it doesn’t back up.'
           : 'This service is stateless and safe to roll back, including any external dependencies.',
         runtimeOnly ? ' I’ll check that the application works after the update.' : '')), acts);
     }

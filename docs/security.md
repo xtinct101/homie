@@ -17,7 +17,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
 The Homie LXC holds an SSH key for the `homie-agent` user on your node. That user can run `pct`, `qm`, `pvesh`, `pvesm` and `journalctl` as root without a password. It isn't root by name, but `pct exec` alone allows any command inside any LXC. Homie checks the node's SSH host key on every connection.
 
-The web app uses one password. Ten wrong attempts from an address lock it out for 15 minutes. Sessions last 30 days, and changing the password signs everyone out.
+The web app uses one password. Ten wrong attempts from an address lock it out for 15 minutes. Sessions last 30 days. Signing out ends that session, and changing the password signs everyone out.
 
 ## What the permission modes protect
 

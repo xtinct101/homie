@@ -30,7 +30,7 @@ Homie never treats missing data as good news. If a check fails, open alerts stay
 
 ## The Alerts page
 
-**Active** also includes findings from the [daily AI check](assistant.md#daily-check) and new Homie releases. **Acknowledge** moves an incident out of the way until it's resolved. If the problem returns later, it opens as a new alert. **Dismiss** hides a daily check finding or a release notice. **Resolved** keeps the last 100 incidents.
+**Active** also includes findings from the [daily AI check](assistant.md#daily-check) and new Homie releases. **Acknowledge** moves an incident out of the way until it's resolved. If the problem returns later, it opens as a new alert. **Dismiss** hides a daily check finding or a release notice. Homie also tells you here if the daily check can't start or phone alerts aren't arriving. **Resolved** keeps the last 100 incidents.
 
 ## Get alerts on your phone
 
@@ -47,9 +47,11 @@ Anyone who knows a topic name on ntfy.sh can read its messages, so choose one th
 Homie sends a notification when:
 - an alert opens, changes level or closes
 - an approval has waited 90 seconds
-- the daily check finishes
+- the daily check finishes or can't start
 - Docker updates are available (once a day at most) or scheduled maintenance ran
 - a new Homie release is out
+
+If a message can't be delivered, Homie tries again for about 20 minutes. If it still fails, **Alerts** shows the reason.
 
 Links in notifications open Homie, so your phone must be on your network or VPN.
 

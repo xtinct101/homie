@@ -24,7 +24,9 @@ You can jump straight to the newest version. This also turns on in-app updates f
 
 ## What updates leave alone
 
-Both methods replace only the `homie` and `lab` programs. They don't update Codex, Claude Code, the built-in skills or the assistant's `AGENTS.md`. If a release changes the skills or instructions, its notes should say what to do.
+Both methods replace the `homie` and `lab` programs. When Homie restarts, it also brings its permission settings for Codex and Claude Code up to date, unless you've edited those files. In that case it leaves them alone and says so in its log.
+
+Updates don't touch Codex, Claude Code, the built-in skills or the assistant's `AGENTS.md`. If a release changes the skills or instructions, its notes should say what to do.
 
 ## Update Codex and Claude Code
 

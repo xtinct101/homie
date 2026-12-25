@@ -14,6 +14,8 @@ import (
 	"homie/internal/store"
 )
 
+var refusal = regexp.MustCompile(`(?m)^Reason: (.{1,200})$`)
+
 var recoveryPath = regexp.MustCompile(`(?m)^Recovery directory: (/var/backups/homie/[A-Za-z0-9_-]+)$`)
 
 // A token authorizes exactly one preview, including membership, protection
@@ -125,10 +127,23 @@ func (s *Server) executePlan(ctx context.Context, p *labview.Plan, a labview.Act
 		}
 		if code == 0 && p.Update.RuntimeOnly {
 			note = "Container stable · check the application manually"
+			if strings.Contains(out, "Web page responded") {
+				note = "Container stable · web page responded"
+			}
 		} else if code == 0 {
 			note = "Verified"
 		} else if strings.Contains(out, "Restored and verified previous image.") {
 			note = "Rolled back"
+			if strings.Contains(out, "Restored the app's data from the backup.") {
+				note += " with the app's data"
+			}
+		} else if strings.Contains(out, "Automatic recovery failed.") {
+			note = "Update failed · needs manual recovery"
+		} else if strings.Contains(out, "Nothing was changed.") {
+			note = "Not started"
+		}
+		if why := refusal.FindStringSubmatch(out); why != nil {
+			note += " · " + why[1]
 		}
 		if path := recoveryPath.FindStringSubmatch(out); path != nil {
 			note += " · " + path[1]

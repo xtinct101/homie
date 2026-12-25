@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type Policy struct {
 	LabDir     string
 	LabConfig  string
 	Home       string
+	DataDir    string // Homie's own data, never the assistant's
 	mu         sync.Mutex
 	protected  []string
 	loadedFrom time.Time
@@ -96,27 +98,25 @@ func (p *Policy) ProtectedHit(text string) string {
 }
 
 // Same list as the lab command refuses, so the card can say why at once.
-var blocked = []struct {
-	re     *regexp.Regexp
-	reason string
-}{
+var blocked = []rule{
 	{regexp.MustCompile(`--remove-orphans`), "never use --remove-orphans: stacks share projects through include: files"},
 	{regexp.MustCompile(`\b(pct|qm)\s+destroy\b`), "deleting a guest is not allowed from Homie; do it in the Proxmox UI"},
+	{regexp.MustCompile(`\bpvesh\s+delete\s[^\n]*/(lxc|qemu)/\d+/?(\s|$)`), "deleting a guest is not allowed from Homie; do it in the Proxmox UI"},
 	{regexp.MustCompile(`\bdocker\s+system\s+prune\b[^\n]*--volumes`), "pruning volumes deletes data"},
-	{regexp.MustCompile(`\b(docker\s+volume\s+(rm|prune)|docker\s+compose\b[^\n]*\bdown\b[^\n]*(-v\b|--volumes))`), "removing Docker volumes deletes data"},
+	{regexp.MustCompile(`\b(docker\s+volume\s+(rm|remove|prune)|docker\s+compose\b[^\n]*\bdown\b[^\n]*(\s-\w*v\w*\b|--volumes))`), "removing Docker volumes deletes data"},
 	{regexp.MustCompile(`\b(mkfs(\.\w+)?|wipefs|zpool\s+destroy|zfs\s+destroy|lvremove|vgremove|pvremove)\b`), "destroying disks, pools or volumes is not allowed from Homie"},
 	{regexp.MustCompile(`\bdd\b[^\n]*\bof=/dev/`), "writing raw devices is not allowed"},
 }
 
 // destructive are the deletions that ask even in Full access mode.
-var destructive = []struct {
-	re     *regexp.Regexp
-	reason string
-}{
-	{regexp.MustCompile(`\brm\s+(-\w*[rR]|--recursive)`), "deletes folders"},
+var destructive = []rule{
+	{regexp.MustCompile(`\brm\s([^\n;|&]*\s)?(-[a-zA-Z]*[rR][a-zA-Z]*|--rec\w*)(\s|$)`), "deletes folders"},
+	{regexp.MustCompile(`\bfind\b[^\n]*\s(-delete\b|-(exec|ok)(dir)?\s+(\S*/)?rm\b)|\bxargs\b[^\n]*\brm\b`), "deletes every file it finds"},
+	{regexp.MustCompile(`\brsync\b[^\n]*\s--(del|remove-)\w*`), "deletes files while copying"},
+	{regexp.MustCompile(`\bdocker\s+(compose\b[^\n;|&]*\s|container\s+)?rm\b[^\n;|&]*\s(-[a-zA-Z]*v[a-zA-Z]*|--volumes)(\s|$)`), "deletes containers and their volumes"},
 	{regexp.MustCompile(`\b(pct|qm)\s+(rollback|restore)\b`), "rolls a guest back, discarding changes since the snapshot"},
 	{regexp.MustCompile(`\b(pct|qm)\s+(delsnapshot|del-snapshot)\b|\bpvesh\s+delete\b`), "deletes Proxmox snapshots or config"},
-	{regexp.MustCompile(`\bdocker\s+(system|volume|image|container)\s+prune\b|\bdocker\s+rmi\b`), "deletes Docker data or images"},
+	{regexp.MustCompile(`\bdocker\s+(system|volume|image|container)\s+prune\b|\bdocker\s+(rmi|image\s+(rm|remove))\b`), "deletes Docker data or images"},
 	{regexp.MustCompile(`\bgit\s+(reset\s+--hard|clean)\b|\btruncate\b|\bshred\b`), "wipes files or uncommitted work"},
 }
 
@@ -126,10 +126,8 @@ func (p *Policy) Destructive(cmdline string) string {
 	code, _ := codeOf(cmdline)
 	parts, _, _ := parseShell(code)
 	if fed := fedCode(cmdline, parts); fed != "" {
-		for _, d := range destructive {
-			if d.re.MatchString(fed) {
-				return d.reason
-			}
+		if why := matchRule(destructive, sameDocker(fed)); why != "" {
+			return why
 		}
 	}
 	return p.destructiveIn(code, 0)
@@ -137,16 +135,8 @@ func (p *Policy) Destructive(cmdline string) string {
 
 func (p *Policy) destructiveIn(code string, depth int) string {
 	parts, subs, opaque := parseShell(code)
-	match := func(text string) string {
-		for _, d := range destructive {
-			if d.re.MatchString(text) {
-				return d.reason
-			}
-		}
-		return ""
-	}
 	if opaque || depth > 4 {
-		return match(code)
+		return matchRule(destructive, sameDocker(code))
 	}
 	for _, sub := range subs {
 		if why := p.destructiveIn(sub, depth+1); why != "" {
@@ -158,7 +148,7 @@ func (p *Policy) destructiveIn(code string, depth int) string {
 		if v, _ := p.simple(append([]string(nil), part.args...), &cwd); v == Allow {
 			continue
 		}
-		if why := match(strings.Join(part.args, " ")); why != "" {
+		if why := matchRule(destructive, append(p.plainLines(part.args), sameDocker(strings.Join(part.args, " ")))...); why != "" {
 			return why
 		}
 	}
@@ -166,15 +156,12 @@ func (p *Policy) destructiveIn(code string, depth int) string {
 }
 
 // risky are changes that ask even in Auto mode.
-var risky = []struct {
-	re     *regexp.Regexp
-	reason string
-}{
-	{regexp.MustCompile(`\brm\s+(-\w*[rR]|--recursive)`), "deletes folders"},
+var risky = []rule{
+	{regexp.MustCompile(`\brm\s([^\n;|&]*\s)?(-[a-zA-Z]*[rR][a-zA-Z]*|--rec\w*)(\s|$)`), "deletes folders"},
 	{regexp.MustCompile(`\b(ufw|iptables|ip6tables|nft|firewall-cmd|pve-firewall)\b|/etc/pve/firewall|\.fw\b`), "changes a firewall"},
 	{regexp.MustCompile(`\b(pct|qm)\s+(stop|shutdown|reboot|rollback|restore|resize|move[-_]volume|move[-_]disk|migrate|set|unlock|template)\b`), "stops, reboots or reshapes a guest"},
 	{regexp.MustCompile(`\b(shutdown|reboot|poweroff|halt)\b`), "shuts down or reboots a machine"},
-	{regexp.MustCompile(`\bdocker\s+(rm|rmi|kill|system\s+prune|image\s+prune|container\s+prune|network\s+(rm|prune))\b|\bdocker\s+compose\b[^\n;|&]*\b(down|rm|kill)\b`), "removes containers or images"},
+	{regexp.MustCompile(`\bdocker\s+(rm|rmi|kill|system\s+prune|image\s+(prune|rm|remove)|container\s+(prune|rm|remove|kill)|network\s+(rm|remove|prune))\b|\bdocker\s+compose\b[^\n;|&]*\b(down|rm|kill)\b`), "removes containers or images"},
 	{regexp.MustCompile(`\bsystemctl\s+(stop|disable|mask|kill)\b`), "stops or disables a service"},
 	{regexp.MustCompile(`\b(apt|apt-get)\s+(remove|purge|autoremove|dist-upgrade|full-upgrade)\b`), "removes or upgrades system packages"},
 	{regexp.MustCompile(`\b(chmod|chown)\s+(-\w*R|--recursive)`), "changes permissions on a whole folder"},
@@ -187,13 +174,13 @@ var risky = []struct {
 
 // awkWrites finds awk programs that run commands or write files; a > in a
 // comparison (NR>1) is a read.
-var awkWrites = regexp.MustCompile(`system\s*\(|\bprintf?\b[^;}\n]*(>|\|)|\|\s*getline|\|&`)
+var awkWrites = regexp.MustCompile(`system\s*\(|\bprintf?\b[^;}\n]*(>|\|)|\|\s*getline|\|&|@\w+\s*\(`)
 
-var sedWrites = regexp.MustCompile(`(^|[;{}\n])\s*[0-9,$/^.*\\]*\s*[weWR]\b|/[gpIiMm0-9]*[we]\b`)
+var sedWrites = regexp.MustCompile(`(^|[;{}\n])\s*[0-9,$/^.*\\]*\s*[weWR]\b|[/|,#@!:%+~][gpIiMm0-9]*[we]\b`)
 
 // secretPath matches files that hold passwords, keys or tokens. Reading them
 // is never a free read: it asks, and read-only runs skip it.
-var secretPath = regexp.MustCompile(`(^|[\s/'"=*{,])([\w.-]*\.env(\.[\w.-]+)?|[\w.-]*secrets?[\w.-]*|[\w.-]*\.(key|pem|p12|pfx|kdbx)|id_(rsa|ed25519|ecdsa)[\w.]*|\.htpasswd|acme\.json|shadow|gshadow|credentials[\w.-]*|[\w.-]*token[\w.-]*|[\w.-]*passw(or)?d[\w.-]*|auth\.json|\.netrc|\.pgpass)(\s|$|[|;&)'"},*])`)
+var secretPath = regexp.MustCompile(`(^|[\s/'"=*{,])([\w.-]*\.env(\.[\w.-]+)?|[\w.-]*secrets?[\w.-]*|[\w.-]*\.(key|pem|p12|pfx|kdbx)|id_(rsa|ed25519|ecdsa)[\w.]*|\.htpasswd|acme\.json|shadow|gshadow|credentials[\w.-]*|[\w.-]*token[\w.-]*|[\w.-]*passw(or)?d[\w.-]*|auth\.json|environ|\.netrc|\.pgpass)(\s|$|[|;&)'"},*])`)
 
 // Secret says why a command line reads a secret file, naming the file, or
 // "". Only the files a command reads count, not words in grep or sed
@@ -301,10 +288,43 @@ func (p *Policy) secretArgs(args []string, depth int) string {
 	}
 	cmd := filepath.Base(args[0])
 	rest := args[1:]
+	switch cmd {
+	case "echo", "printf":
+		for _, a := range rest {
+			if secretVar.MatchString(a) {
+				return "prints a password or key"
+			}
+		}
+	case "printenv":
+		for _, a := range rest {
+			if secretName.MatchString(a) {
+				return "prints a password or key"
+			}
+		}
+	case "ps":
+		if psEnv(rest) {
+			return "prints the environment of every process, which may hold passwords"
+		}
+	}
 	if metaOnly[cmd] {
 		return ""
 	}
+	hidden := false
+	if cmd == "lab" && len(rest) > 0 && rest[0] == "ro" {
+		if i := slices.Index(rest, "--"); i >= 0 {
+			if in := commandWords(rest[i+1:]); len(in) > 0 && filepath.Base(in[0]) == "docker" {
+				cmd, rest, hidden = "docker", in[1:], true // lab hides the values it knows
+			}
+		}
+	}
 	switch cmd {
+	case "docker", "docker-compose":
+		if cmd == "docker-compose" {
+			rest = append([]string{"compose"}, rest...)
+		}
+		if why := dockerSecret(rest, hidden); why != "" {
+			return why
+		}
 	case "lab":
 		if len(rest) == 0 {
 			return ""
@@ -469,13 +489,11 @@ func (p *Policy) Risky(cmdline string) string {
 	}
 	parts, _, _ := parseShell(code)
 	if fed := fedCode(cmdline, parts); fed != "" {
-		for _, r := range risky {
-			if r.re.MatchString(fed) {
-				return r.reason
-			}
+		if why := matchRule(risky, sameDocker(fed)); why != "" {
+			return why
 		}
 	}
-	return ""
+	return p.Destructive(cmdline)
 }
 
 // fileWriters copy or write into the files named in their arguments.
@@ -590,12 +608,7 @@ func (p *Policy) certOnly(srcs []string, body, cwd string) bool {
 func (p *Policy) riskyIn(code, bodies string, depth int) string {
 	parts, subs, opaque := parseShell(code)
 	if opaque || depth > 4 {
-		for _, r := range risky {
-			if r.re.MatchString(code) {
-				return r.reason
-			}
-		}
-		return ""
+		return matchRule(risky, sameDocker(code))
 	}
 	for _, sub := range subs {
 		if why := p.riskyIn(sub, "", depth+1); why != "" {
@@ -628,10 +641,8 @@ func (p *Policy) riskyIn(code, bodies string, depth int) string {
 		if v == Allow && !writesOut {
 			continue
 		}
-		for _, r := range risky {
-			if r.re.MatchString(line) {
-				return r.reason
-			}
+		if why := matchRule(risky, append(p.plainLines(part.args), sameDocker(line))...); why != "" {
+			return why
 		}
 	}
 	return ""
@@ -670,6 +681,9 @@ var wrappers = map[string]int{"timeout": 1, "nice": 0, "ionice": 0, "stdbuf": 0,
 func (p *Policy) Command(cmdline string) (Verdict, string) {
 	// Here-document text is data (often the agent's own notes), so it is
 	// left out of every check below.
+	if why := p.OwnKeys(cmdline); why != "" {
+		return Forbid, why
+	}
 	code, bodyRuns := codeOf(cmdline)
 	parts, subs, opaque := parseShell(code)
 	opaque = opaque || bodyRuns
@@ -677,10 +691,8 @@ func (p *Policy) Command(cmdline string) (Verdict, string) {
 	if opaque || fed != "" || runsText(parts) {
 		// Command substitution, or text piped into a shell, can hide a
 		// command, so check the whole line, with code fed on stdin.
-		for _, b := range blocked {
-			if b.re.MatchString(code + "\n" + fed) {
-				return Forbid, b.reason
-			}
+		if why := matchRule(blocked, sameDocker(code+"\n"+fed)); why != "" {
+			return Forbid, why
 		}
 	}
 	for _, bad := range []string{"/etc/homie", ".ssh/", "/.codex/", "/.claude/"} {
@@ -857,6 +869,7 @@ func (p *Policy) simple(args []string, cwd *string) (Verdict, string) {
 		return Allow, ""
 	}
 	// Shell syntax and leading VAR=value assignments.
+	safe, loaded := true, false
 	for len(args) > 0 {
 		a := args[0]
 		switch {
@@ -865,12 +878,19 @@ func (p *Policy) simple(args []string, cwd *string) (Verdict, string) {
 		case strings.HasPrefix(a, "(") && len(a) > 1:
 			args[0] = strings.TrimLeft(a, "(")
 		case strings.Contains(a, "=") && !strings.HasPrefix(a, "-"):
+			name, _, _ := strings.Cut(a, "=")
+			name = strings.TrimSuffix(name, "+")
+			safe = safe && safeVar.MatchString(name)
+			loaded = loaded || loadedVar.MatchString(name)
 			args = args[1:]
 		default:
 			goto checked
 		}
 	}
 checked:
+	if loaded || !safe && len(args) > 0 && !shellEnds[args[0]] {
+		return Ask, "" // a variable can make the next command run another program
+	}
 	if len(args) == 0 || shellEnds[args[0]] {
 		return Allow, ""
 	}
@@ -897,11 +917,8 @@ checked:
 	// Forbidden patterns count where they run, not in text a read command
 	// prints or searches for (echo "never use --remove-orphans").
 	if !plainRead[cmd] || cmd == "env" {
-		line := strings.Join(args, " ")
-		for _, b := range blocked {
-			if b.re.MatchString(line) {
-				return Forbid, b.reason
-			}
+		if why := matchRule(blocked, append(p.plainLines(args), sameDocker(strings.Join(args, " ")))...); why != "" {
+			return Forbid, why
 		}
 	}
 	if strings.HasPrefix(args[0], "#") {
@@ -910,6 +927,15 @@ checked:
 	switch cmd {
 	case "python3", "python":
 		if len(rest) >= 2 && rest[0] == "-m" && rest[1] == "json.tool" {
+			plain := 0
+			for _, a := range rest[2:] {
+				if !strings.HasPrefix(a, "-") {
+					plain++
+				}
+			}
+			if plain > 1 {
+				return Ask, "" // the second name is written
+			}
 			return Allow, "" // pretty-prints JSON
 		}
 		return Ask, ""
@@ -947,7 +973,8 @@ checked:
 		return Allow, ""
 	case "awk", "gawk", "mawk":
 		for _, a := range rest {
-			if awkWrites.MatchString(a) || a == "-i" {
+			option := strings.HasPrefix(a, "-") && a != "-" && a != "--" && a != "-e" && !strings.HasPrefix(a, "-F") && !strings.HasPrefix(a, "-v")
+			if awkWrites.MatchString(a) || option {
 				return Ask, ""
 			}
 		}
@@ -966,26 +993,19 @@ checked:
 		return Allow, ""
 	case "journalctl":
 		for _, a := range rest {
-			if a == "-f" || a == "--follow" || strings.HasPrefix(a, "--vacuum") || a == "--rotate" || a == "--flush" {
+			if a == "-f" || a == "--follow" || strings.HasPrefix(a, "--vacuum") || a == "--rotate" || a == "--flush" ||
+				strings.HasPrefix(a, "--cu") && a != "--cursor" || strings.HasPrefix(a, "--up") || strings.HasPrefix(a, "--se") || a == "--sync" || strings.HasPrefix(a, "--rel") {
 				return Ask, ""
 			}
 		}
 		return Allow, ""
 	case "ip":
-		for _, a := range rest {
-			switch a {
-			case "add", "del", "delete", "set", "flush", "change", "replace", "append":
-				return Ask, ""
-			}
+		if !ipReads(rest) {
+			return Ask, ""
 		}
 		return Allow, ""
 	case "docker":
-		words := []string{}
-		for _, a := range rest {
-			if !strings.HasPrefix(a, "-") {
-				words = append(words, a)
-			}
-		}
+		words := dockerWords(rest)
 		if len(words) > 0 {
 			switch words[0] {
 			case "ps", "images", "inspect", "version", "info", "stats", "top", "port", "diff":
@@ -998,11 +1018,20 @@ checked:
 				}
 				return Allow, ""
 			case "compose":
-				for _, w := range words[1:] {
-					switch w {
-					case "ls", "ps", "config", "images", "top", "version":
-						return Allow, ""
+				words = composeWords(words[1:])
+				if len(words) == 0 {
+					return Allow, ""
+				}
+				switch words[0] {
+				case "config":
+					for _, a := range words[1:] {
+						if hasShort(a, "o") || strings.HasPrefix(a, "--output") {
+							return Ask, ""
+						}
 					}
+					return Allow, ""
+				case "ls", "ps", "images", "top", "version":
+					return Allow, ""
 				}
 			case "container", "image", "network", "volume":
 				if len(words) > 1 && (words[1] == "ls" || words[1] == "inspect" || words[1] == "list") {
@@ -1027,45 +1056,38 @@ checked:
 		}
 		return Ask, ""
 	case "git":
-		sub := ""
-		for _, a := range rest {
-			if !strings.HasPrefix(a, "-") {
-				sub = a
-				break
-			}
-		}
-		switch sub {
-		case "status", "log", "diff", "show", "ls-files", "blame", "rev-parse", "grep", "add", "commit":
+		if p.gitReads(rest, *cwd) {
 			return Allow, "" // the lab notes repo is the agent's own memory
 		}
 		return Ask, ""
 	case "find":
 		for _, a := range rest {
-			switch a {
-			case "-exec", "-execdir", "-delete", "-ok", "-fprint", "-fprintf", "-fls":
+			if a == "-delete" || strings.HasPrefix(a, "-exec") || strings.HasPrefix(a, "-ok") || strings.HasPrefix(a, "-fprint") || a == "-fls" {
 				return Ask, ""
 			}
 		}
 		return Allow, ""
 	case "sed":
-		for _, a := range rest {
-			if strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--follow") {
-				return Ask, ""
-			}
-			// w writes a file and e runs a command; anything else only prints.
-			if !strings.HasPrefix(a, "-") && sedWrites.MatchString(a) {
-				return Ask, ""
-			}
+		if !sedReads(rest) {
+			return Ask, ""
 		}
 		return Allow, ""
 	case "curl":
+		if !curlReads(rest) {
+			return Ask, ""
+		}
+		return Allow, ""
+	case "export", "local", "read":
 		for _, a := range rest {
-			if a == "-X" || a == "--request" || strings.HasPrefix(a, "-d") || strings.HasPrefix(a, "--data") ||
-				a == "-T" || a == "--upload-file" || a == "-F" || a == "--form" || a == "-o" || a == "-O" || a == "--output" {
+			name, _, _ := strings.Cut(a, "=")
+			if loadedVar.MatchString(name) {
 				return Ask, ""
 			}
 		}
 		return Allow, ""
+	}
+	if writesAnyway(cmd, rest) {
+		return Ask, ""
 	}
 	if plainRead[cmd] {
 		if cmd == "tail" {
@@ -1093,6 +1115,9 @@ func (p *Policy) Edit(path string) (Verdict, string) {
 		if clean == bad || strings.HasPrefix(clean, bad+"/") {
 			return Forbid, "Homie's own settings and keys are changed from the web app, not by the agent"
 		}
+	}
+	if p.OwnFile(clean) != "" {
+		return Forbid, ownKeysReason
 	}
 	rel, err := filepath.Rel(p.LabDir, clean)
 	if err != nil || strings.HasPrefix(rel, "..") {

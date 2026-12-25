@@ -60,7 +60,7 @@ If this fails, the LXC can't reach the node over SSH. Check that:
 - **A model is missing:** select **Refresh plan and models** in **Settings → AI**.
 - **"This conversation is read-only":** switch the mode under the message box.
 - **Learn my lab is grayed out:** Homie needs a working Proxmox connection and one connected AI account.
-- **The daily check doesn't run:** finish the lab review first, and check the time and [time zone](setup.md#set-the-time-zone).
+- **The daily check doesn't run:** look for the reason in **Alerts**. Finish the lab review first, and check the time and [time zone](setup.md#set-the-time-zone).
 
 ## Lost password or setup link
 

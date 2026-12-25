@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +43,8 @@ type Review struct {
 }
 
 type ImageCheck struct {
-	Manual     string      `json:"manual,omitempty"`
+	Manual     string      `json:"manual,omitempty"`  // why no schedule may update it
+	AIOnly     string      `json:"ai_only,omitempty"` // why only AI managed may update it
 	Workload   string      `json:"workload,omitempty"`
 	ID         string      `json:"id"`
 	Host       int         `json:"host"`
@@ -50,6 +52,7 @@ type ImageCheck struct {
 	Image      string      `json:"image"`
 	ImageID    string      `json:"image_id,omitempty"`
 	Local      string      `json:"local,omitempty"`
+	Version    string      `json:"version,omitempty"` // tag a digest pin stands for
 	Problem    string      `json:"problem,omitempty"`
 	Excluded   string      `json:"excluded,omitempty"`
 	Candidates []Candidate `json:"candidates,omitempty"`
@@ -350,8 +353,8 @@ func (v *View) scanImages(parent context.Context) (result error) {
 	r := UpdateReport{}
 	names := v.updateExclusions()
 	type job struct {
-		index   int
-		digests []string
+		index int
+		image installedImage
 	}
 	groups := map[string][]job{}
 	var pending int
@@ -370,6 +373,13 @@ func (v *View) scanImages(parent context.Context) (result error) {
 			continue
 		}
 		installed := v.installedImages(ctx, g.ID, ids)
+		// Recreating a container cuts off the ones that borrow its network.
+		lender := map[string]bool{}
+		for _, im := range installed {
+			if id, ok := strings.CutPrefix(im.Network, "container:"); ok {
+				lender[id] = true
+			}
+		}
 		for _, c := range l.Containers {
 			if c.GuestID != g.ID || c.State != "running" {
 				continue
@@ -385,26 +395,51 @@ func (v *View) scanImages(parent context.Context) (result error) {
 				x.Image = im.Ref
 				x.ImageID = im.ID
 				ref, parseErr := registry.Parse(im.Ref)
+				var care []string
+				pinned := false
+				if pin, _, err := registry.ParsePinned(im.Ref); err == nil {
+					ref, parseErr, pinned = pin, nil, true
+					care = append(care, "Pinned by digest")
+				}
 				if parseErr == nil && c.Stack != "" && c.Service != "" {
-					switch {
-					case im.Writable:
-						x.Manual = "Writable data"
-					case c.Health == "" || c.Health == "none":
-						x.Manual = "No Docker health check"
-					case c.Health != "healthy":
-						x.Manual = "Passing health check required"
-					case !registry.Versioned(ref.Tag):
-						x.Manual = "Tracking tag"
-					}
+					dir := ""
 					for _, project := range l.Stacks {
-						if project.GuestID == g.ID && project.Name == c.Stack && project.Protected {
-							x.Manual = "Protected project"
+						if project.GuestID == g.ID && project.Name == c.Stack {
+							dir = project.Dir
+							if project.Protected {
+								x.Manual = "Protected project"
+							}
 						}
 					}
+					if c.Health == "" || c.Health == "none" {
+						care = append(care, "No Docker health check")
+					}
+					mounts, err := reviewMounts(im.Mounts, dir)
+					if len(mounts) > 0 {
+						care = append(care, "Writable data")
+					}
+					switch {
+					case x.Manual != "":
+					case err != nil:
+						x.Manual = "Data mounts unknown"
+					case c.Health != "" && c.Health != "none" && c.Health != "healthy":
+						x.Manual = "Passing health check required"
+					case lender[c.ID]:
+						x.Manual = "Other containers use its network"
+					// A bare digest gets its version from the registry below.
+					case !registry.Versioned(ref.Tag) && !(pinned && ref.Tag == ""):
+						x.Manual = "Tracking tag"
+					}
+					for _, m := range mounts {
+						if x.Manual == "" && !m.Supported && !m.External {
+							x.Manual = "No safe backup for " + m.Destination
+						}
+					}
+					x.AIOnly = strings.Join(care, " · ")
 					x.Workload = fmt.Sprintf("%d/%s/%s/%s/%s/%s", g.ID, g.Name, c.Stack, c.Service, ref.Registry, ref.Repo)
 				}
 				repo := ref.Registry + "/" + ref.Repo
-				groups[repo] = append(groups[repo], job{len(r.Checks), im.Digests})
+				groups[repo] = append(groups[repo], job{len(r.Checks), im})
 				pending++
 			}
 			r.Checks = append(r.Checks, x)
@@ -430,7 +465,7 @@ func (v *View) scanImages(parent context.Context) (result error) {
 					if ctx.Err() != nil {
 						return
 					}
-					cache.compare(ctx, &r.Checks[j.index], j.digests)
+					cache.compare(ctx, &r.Checks[j.index], j.image)
 					v.mu.Lock()
 					v.scan.Done++
 					v.mu.Unlock()
@@ -483,42 +518,52 @@ func (v *View) scanImages(parent context.Context) (result error) {
 }
 
 type installedImage struct {
-	Writable bool
-	ID, Ref  string
-	Digests  []string
+	ID, Ref string
+	Network string
+	Mounts  string // JSON as Docker reports it
+	Digests []string
+	Label   string // version the image says it is, unverified
 }
 
 // Join by IDs even when one container disappears during a batch.
 func (v *View) installedImages(ctx context.Context, host int, ids []string) map[string]installedImage {
 	base := []string{"ro", strconv.Itoa(host), "--", "docker"}
-	data, _ := v.Out(ctx, append(append(base, "inspect", "--format", "{{.Id}} {{.Image}} {{.Config.Image}} {{range .Mounts}}{{if .RW}}w{{end}}{{end}}"), ids...)...)
-	images := map[string][]string{}
+	data, _ := v.Out(ctx, append(append(base, "inspect", "--format", "{{.Id}} {{.Image}} {{.Config.Image}} {{.HostConfig.NetworkMode}} {{json .Mounts}}"), ids...)...)
+	images := map[string]installedImage{}
 	result := map[string]installedImage{}
 	var keys []string
 	for line := range strings.Lines(data) {
-		f := strings.Fields(line)
-		if (len(f) != 3 && len(f) != 4) || !shaDigest.MatchString(f[1]) {
+		f := strings.SplitN(strings.TrimSpace(line), " ", 5)
+		if len(f) != 5 || !shaDigest.MatchString(f[1]) {
 			continue
 		}
-		result[f[0]] = installedImage{ID: f[1], Ref: f[2], Writable: len(f) == 4}
+		result[f[0]] = installedImage{ID: f[1], Ref: f[2], Network: f[3], Mounts: f[4]}
 		if _, ok := images[f[1]]; !ok {
-			images[f[1]] = nil
+			images[f[1]] = installedImage{}
 			keys = append(keys, f[1])
 		}
 	}
 	if len(keys) == 0 {
 		return result
 	}
-	data, _ = v.Out(ctx, append(append(base, "image", "inspect", "--format", "{{.Id}} {{json .RepoDigests}}"), keys...)...)
+	data, _ = v.Out(ctx, append(append(base, "image", "inspect", "--format", "{{.Id}} {{json .RepoDigests}} {{json .Config}}"), keys...)...)
 	for line := range strings.Lines(data) {
 		id, raw, _ := strings.Cut(line, " ")
-		var digests []string
-		if json.Unmarshal([]byte(raw), &digests) == nil {
-			images[id] = digests
+		var found installedImage
+		dec := json.NewDecoder(strings.NewReader(raw))
+		if dec.Decode(&found.Digests) != nil {
+			continue
 		}
+		// Ask for the whole config: Docker omits Labels when an image has
+		// none, and a template naming it would then fail for the whole batch.
+		var config struct{ Labels map[string]string }
+		if dec.Decode(&config) == nil {
+			found.Label = config.Labels["org.opencontainers.image.version"]
+		}
+		images[id] = found
 	}
 	for id, im := range result {
-		im.Digests = images[im.ID]
+		im.Digests, im.Label = images[im.ID].Digests, images[im.ID].Label
 		result[id] = im
 	}
 	return result
@@ -544,14 +589,55 @@ func (s scanCache) digest(ctx context.Context, ref registry.Ref) string {
 	return d
 }
 
-func (s scanCache) compare(ctx context.Context, x *ImageCheck, local []string) {
+func (s scanCache) versions(ctx context.Context, ref registry.Ref) []string {
+	key := ref.Registry + "/" + ref.Repo
+	if list, ok := s.tags[key]; ok {
+		return list
+	}
+	req, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	list, err := s.reg.Tags(req, ref)
+	if err != nil {
+		list = nil
+	}
+	s.tags[key] = list
+	return list
+}
+
+// identify finds the version tag that points to one of the digests. The
+// image's own label is only a hint: some images inherit it from their base,
+// so every guess is checked against the registry. A sample of the newest
+// versions bounds the cost for an image that matches nothing.
+func (s scanCache) identify(ctx context.Context, ref registry.Ref, label string, versions []string, matches map[string]bool) string {
+	var guesses []string
+	for _, tag := range []string{label, "v" + label} {
+		if label != "" && registry.Versioned(tag) && slices.Contains(versions, tag) {
+			guesses = append(guesses, tag)
+		}
+	}
+	guesses = append(guesses, registry.Sample(versions, 15)...)
+	for _, tag := range guesses {
+		ref.Tag = tag
+		if matches[s.digest(ctx, ref)] {
+			return tag
+		}
+	}
+	return ""
+}
+
+func (s scanCache) compare(ctx context.Context, x *ImageCheck, im installedImage) {
+	matches := map[string]bool{}
 	ref, err := registry.Parse(x.Image)
+	if pin, digest, pinErr := registry.ParsePinned(x.Image); pinErr == nil && shaDigest.MatchString(digest) {
+		ref, err = pin, nil
+		matches[digest] = true
+		x.Local = digest
+	}
 	if err != nil || strings.HasPrefix(x.Image, "sha256:") {
-		x.Excluded = "Pinned or untagged image"
+		x.Excluded = "Untagged image"
 		return
 	}
-	matches := map[string]bool{}
-	for _, l := range local {
+	for _, l := range im.Digests {
 		name, d, _ := strings.Cut(l, "@")
 		r, err := registry.Parse(name)
 		if err == nil && r.Registry == ref.Registry && r.Repo == ref.Repo && shaDigest.MatchString(d) {
@@ -563,19 +649,22 @@ func (s scanCache) compare(ctx context.Context, x *ImageCheck, local []string) {
 		x.Problem = "No matching repository digest. Local build or missing metadata."
 		return
 	}
+	if ref.Tag == "" {
+		versions := s.versions(ctx, ref)
+		if len(versions) == 0 {
+			x.Problem = "Version list unavailable"
+			return
+		}
+		ref.Tag = s.identify(ctx, ref, im.Label, versions, matches)
+		if ref.Tag == "" {
+			x.Problem = "Pinned by digest. No recent version tag matches it, so newer versions can't be compared."
+			return
+		}
+		x.Version = ref.Tag
+	}
 	tags := []string{ref.Tag}
 	if registry.Versioned(ref.Tag) {
-		key := ref.Registry + "/" + ref.Repo
-		versions, ok := s.tags[key]
-		if !ok {
-			req, cancel := context.WithTimeout(ctx, 30*time.Second)
-			versions, err = s.reg.Tags(req, ref)
-			cancel()
-			if err != nil {
-				versions = nil
-			}
-			s.tags[key] = versions
-		}
+		versions := s.versions(ctx, ref)
 		if len(versions) == 0 {
 			x.Problem = "Version list unavailable"
 		}

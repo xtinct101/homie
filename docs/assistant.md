@@ -71,6 +71,8 @@ Once you finish the lab review, the assistant checks the lab every day at 08:00 
 
 Change the time in **Settings → Lab**, or type `off` to stop it. **Run it now** works whether or not the schedule is on.
 
+If the check can't start, for example because the AI account is signed out, **Alerts** shows why and Homie tries again every 30 minutes.
+
 This is separate from [monitoring](monitoring.md), which runs every minute without AI.
 
 ## Use a terminal

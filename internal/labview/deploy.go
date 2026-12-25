@@ -34,9 +34,46 @@ type Deployment struct {
 	Include     string        `json:"include,omitempty"`
 	Mounts      []UpdateMount `json:"mounts,omitempty"`
 	RuntimeOnly bool          `json:"runtime_only,omitempty"`
+	Automatic   bool          `json:"automatic,omitempty"`
+}
+
+// Data lists the folders that are archived before the update, leaving out
+// media libraries that stay as they are.
+func (d *Deployment) Data() (own []UpdateMount) {
+	for _, m := range d.Mounts {
+		if !m.External {
+			own = append(own, m)
+		}
+	}
+	return own
 }
 
 var serviceName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+// includePattern matches an entry of a Compose include list that names the
+// service's own file, plain or as "path:", with or without quotes and a
+// comment after it. deploy.py accepts the same forms.
+func includePattern(service string) string {
+	return `^[[:space:]]*-[[:space:]]+(path:[[:space:]]+)?["']?([.]/)?compose/` + regexp.QuoteMeta(service) + `[.]ya?ml["']?([[:space:]]+#.*|[[:space:]]*)$`
+}
+
+// includedFile returns the one file named by the matching include lines,
+// relative to the project, or "".
+func includedFile(lines, service string) string {
+	file := regexp.MustCompile("compose/" + regexp.QuoteMeta(service) + "[.]ya?ml")
+	entry := regexp.MustCompile(includePattern(service))
+	found := ""
+	for _, line := range strings.Split(lines, "\n") {
+		if !entry.MatchString(line) {
+			continue
+		}
+		if found != "" {
+			return "" // listed twice
+		}
+		found = file.FindString(line)
+	}
+	return found
+}
 
 func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a Action) (*Plan, error) {
 	if c.State != "running" || !serviceName.MatchString(c.Service) {
@@ -86,16 +123,33 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 				return nil, errors.New("major releases require a separate migration plan")
 			}
 			ref, err := registry.Parse(x.Image)
+			name, pin := x.Image, ""
+			if r, digest, pinErr := registry.ParsePinned(x.Image); pinErr == nil {
+				ref, err = r, nil
+				name, pin = strings.TrimSuffix(x.Image, "@"+digest), "@"+u.Digest
+				if name = strings.TrimSuffix(name, ":"+r.Tag); r.Tag == "" {
+					ref.Tag = x.Version
+				}
+				if ref.Tag == "" {
+					return nil, errors.New("unknown current version")
+				}
+			}
 			if err != nil || !shaDigest.MatchString(u.Digest) || !shaDigest.MatchString(x.ImageID) || hit(x.Image, names) != "" {
 				return nil, errors.New("invalid or protected update")
 			}
 			to := x.Image
+			if pin != "" {
+				// Stay pinned, and name the version so it can be read.
+				to = name + ":" + u.Tag + pin
+			}
 			if ref.Tag != u.Tag {
 				minor, _ := registry.Newer(ref.Tag, []string{u.Tag})
 				if minor == "" || !serviceName.MatchString(u.Tag) {
 					return nil, errors.New("incompatible version")
 				}
-				to = strings.TrimSuffix(x.Image, ":"+ref.Tag) + ":" + u.Tag
+				if pin == "" {
+					to = strings.TrimSuffix(x.Image, ":"+ref.Tag) + ":" + u.Tag
+				}
 			}
 			ref.Tag = u.Tag
 			req, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -113,21 +167,34 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	// Bind the verification level to the reviewed container and confirmation.
 	// A failing or starting health check never qualifies for this path.
 	d.RuntimeOnly = noCheck
+	d.Automatic = a.Automatic
 	id := strconv.Itoa(c.GuestID)
 	sources := project.Files
 	if d.From != d.To && len(project.Files) == 1 {
 		// Only discover a literal service include in this project's compose/ directory.
 		// Execution validates its membership again before modifying the file.
-		pattern := "^[[:space:]]*-[[:space:]]+([.]/)?compose/" + regexp.QuoteMeta(c.Service) + "[.]ya?ml[[:space:]]*$"
-		if line, err := v.Out(ctx, "ro", id, "--", "grep", "-E", pattern, project.Files[0]); err == nil {
-			fields := strings.Fields(line)
-			if len(fields) == 2 && fields[0] == "-" {
-				rel := strings.TrimPrefix(fields[1], "./")
-				if rel == "compose/"+c.Service+".yml" || rel == "compose/"+c.Service+".yaml" {
-					d.Include = path.Join(project.Dir, rel)
-					sources = append([]string{project.Files[0]}, d.Include)
-				}
+		if lines, err := v.Out(ctx, "ro", id, "--", "grep", "-E", includePattern(c.Service), project.Files[0]); err == nil {
+			if rel := includedFile(lines, c.Service); rel != "" {
+				d.Include = path.Join(project.Dir, rel)
+				sources = append([]string{project.Files[0]}, d.Include)
 			}
+		}
+	}
+	if d.From != d.To {
+		// The guest edits exactly one literal image line. Say so now if there
+		// isn't one, instead of failing after the confirmation.
+		where := sources
+		if d.Include != "" {
+			where = []string{d.Include}
+		}
+		pattern := "^[[:space:]]*image:[[:space:]]*[\"']?" + regexp.QuoteMeta(d.From) + "[\"']?[[:space:]]*(#.*)?$"
+		lines, _ := v.Out(ctx, append([]string{"ro", id, "--", "grep", "-hE", "--", pattern}, where...)...)
+		if n := len(strings.FieldsFunc(lines, func(r rune) bool { return r == '\n' })); n != 1 {
+			found := "couldn't find the line that sets"
+			if n > 1 {
+				found = "found more than one line that sets"
+			}
+			p.Blocked = append(p.Blocked, "Homie "+found+" image: "+d.From+" in "+strings.Join(where, ", ")+". Change the version in the Compose file that sets it, then deploy the stack.")
 		}
 	}
 	hashes, err := v.Out(ctx, append([]string{"ro", id, "--", "sha256sum", "--"}, sources...)...)
@@ -139,7 +206,7 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	if err != nil {
 		return nil, errors.New("cannot verify data mounts")
 	}
-	d.Mounts, err = reviewMounts(raw, project.Dir, c.Service)
+	d.Mounts, err = reviewMounts(raw, project.Dir)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +214,7 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	p.Summary = fmt.Sprintf("%s on %s · %s → %s", c.Stack, c.Guest, d.From, d.To)
 	p.Update = &d
 	for _, m := range d.Mounts {
-		if !m.Supported {
+		if !m.Supported && !m.External {
 			p.Blocked = append(p.Blocked, "Homie cannot safely archive "+m.Destination+". Check whether this path is shared and how to back it up before updating manually.")
 		}
 	}
@@ -156,14 +223,17 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	}
 	p.Title = "Update " + c.Service
 	if d.RuntimeOnly {
-		p.Summary += ". Recreates only this service. You’ll need to verify the application afterward."
+		p.Summary += ". Recreates only this service, then checks that it stays up and that its web page still responds, if it has one."
 	} else {
 		p.Summary += ". Recreates only this service and checks Docker health."
 	}
-	if len(d.Mounts) > 0 {
-		p.Summary += " Homie will stop the service, archive its writable data and verify the backup. Recovery after a failed upgrade is manual."
+	if len(d.Data()) > 0 {
+		p.Summary += " Homie stops the service and backs up its data first. If the checks fail, it restores the old version together with that data."
 	} else {
-		p.Summary += " No writable mounts. Homie will attempt image rollback if verification fails."
+		p.Summary += " If the checks fail, Homie restores the old version."
+	}
+	if len(d.Data()) < len(d.Mounts) {
+		p.Summary += " Media folders are not backed up or changed by Homie."
 	}
 	b, _ := json.Marshal(d)
 	p.Scope += "/" + a.Candidate + "/" + Digest(string(b))
@@ -179,9 +249,13 @@ type UpdateMount struct {
 	Destination string `json:"destination"`
 	SourceHash  string `json:"source_hash"`
 	Supported   bool   `json:"supported"`
+	External    bool   `json:"external,omitempty"` // a media library, left as it is
 }
 
-func reviewMounts(raw, dir, service string) ([]UpdateMount, error) {
+// Folder names that hold a media library instead of an app's own state.
+var mediaFolder = regexp.MustCompile("(?i)^(media|movies?|films?|tv|tv[-_ ]?shows|shows|series|anime|music|books|ebooks|audiobooks|podcasts|comics|manga|downloads?|torrents?|usenet|nzb|(in)?complete)$")
+
+func reviewMounts(raw, dir string) ([]UpdateMount, error) {
 	var entries []struct {
 		Type, Source, Destination, Driver string
 		RW                                *bool
@@ -189,6 +263,10 @@ func reviewMounts(raw, dir, service string) ([]UpdateMount, error) {
 	invalid := errors.New("cannot verify data mounts")
 	if json.Unmarshal([]byte(raw), &entries) != nil || entries == nil {
 		return nil, invalid
+	}
+	hasConfig := false
+	for _, m := range entries {
+		hasConfig = hasConfig || m.Destination == "/config"
 	}
 	var mounts []UpdateMount
 	for _, m := range entries {
@@ -202,17 +280,19 @@ func reviewMounts(raw, dir, service string) ([]UpdateMount, error) {
 			return nil, invalid
 		}
 		ok := m.Type == "volume" && m.Driver == "local"
+		clean := path.IsAbs(m.Source) && path.Clean(m.Source) == m.Source && m.Source != "/"
+		external := false
 		if m.Type == "bind" {
-			ok = m.Destination == "/config"
-			for _, folder := range []string{"appdata", "config"} {
-				dedicated := path.Join(dir, folder, service)
-				if m.Source == dedicated || strings.HasPrefix(m.Source, dedicated+"/") {
-					ok = true
-				}
-			}
+			inside := dir != "" && strings.HasPrefix(m.Source, dir+"/")
+			ok = m.Destination == "/config" || inside
+			// Apps that keep their settings in /config use /data for the
+			// library. On its own, /data is more likely the app's state.
+			external = clean && m.Destination != "/config" && !strings.HasPrefix(dir+"/", m.Source+"/") &&
+				(mediaFolder.MatchString(path.Base(m.Destination)) ||
+					!inside && (mediaFolder.MatchString(path.Base(m.Source)) || hasConfig && m.Destination == "/data"))
+			external = external || m.Source == "/etc/localtime" || m.Source == "/etc/timezone"
 		}
-		ok = ok && path.IsAbs(m.Source) && path.Clean(m.Source) == m.Source && m.Source != "/"
-		mounts = append(mounts, UpdateMount{m.Type, m.Destination, Digest(m.Source), ok})
+		mounts = append(mounts, UpdateMount{m.Type, m.Destination, Digest(m.Source), ok && clean && !external, external})
 	}
 	sort.Slice(mounts, func(i, j int) bool { return mounts[i].Destination < mounts[j].Destination })
 	return mounts, nil

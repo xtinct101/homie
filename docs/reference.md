@@ -38,7 +38,7 @@ Homie and the assistant use this command to reach your guests. You can use it to
 | Command | What it does |
 | --- | --- |
 | `lab list` | Lists guests. Add `--json` for full details. |
-| `lab ro media -- docker ps` | Runs a command only if it's on the read-only list |
+| `lab ro media -- docker ps` | Runs a command only if it's on the read-only list. Hides passwords it recognizes in `docker inspect` and `docker compose config`. |
 | `lab run media -- docker restart app` | Runs any command that isn't blocked |
 | `lab sh media 'df -h \| sort'` | Runs a shell script, for pipes and redirects |
 | `lab put media /opt/app/compose.yml < file` | Writes a file and keeps a copy in the notes repository |
@@ -48,7 +48,7 @@ Homie and the assistant use this command to reach your guests. You can use it to
 | `lab monitor capabilities` | Homie's features and current settings |
 
 > [!CAUTION]
-> In a terminal, `lab run`, `lab sh` and `lab put` don't ask for approval. Commands that match a protected name fail unless you add `--protected`, as in `lab run --protected media -- …`.
+> In a terminal, `lab run`, `lab sh` and `lab put` don't ask for approval. Commands that Homie recognizes as touching a protected name fail unless you add `--protected`, as in `lab run --protected media -- …`.
 
 History keys look like `guest/110`, `node/pve`, `storage/pve/local` and `container/110/<full-id>`.
 

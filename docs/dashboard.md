@@ -50,12 +50,12 @@ Homie only opens files that Compose lists for the project, up to 256 KiB. It doe
 Add names under **Settings → Access → Protected**. A name matches any guest, stack, service or container that contains it, ignoring case. `db` matches `media-db` and `dbeaver`, so choose names with care.
 
 - Controls that affect a protected item show a red warning and need an extra confirmation. Snapshots don't.
-- Homie looks for the name in the assistant's commands and asks you first, even in Full access.
+- When Homie recognizes that a command from the assistant affects a protected item, it asks you first, even in Full access.
 - Homie won't update a protected container, or anything else in its Compose project.
 
 One protected container also protects its stack and its guest.
 
-Protection is a reminder that works by matching names. It lowers the chance of a mistake, but it can't guarantee that a workload is never touched. Keep backups of anything critical.
+Protection is a reminder that works by recognizing names and commands. It lowers the chance of a mistake, but it can't guarantee that a workload is never touched. Keep backups of anything critical.
 
 ## Activity
 
