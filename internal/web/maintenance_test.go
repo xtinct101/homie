@@ -124,7 +124,7 @@ func (r *assessmentRuntime) Run(_ context.Context, t *agent.Turn) error {
 // registry recheck, guest command boundary, journal and audit. The fixture
 // never dispatches a Docker or SSH command.
 func TestScheduledUpdates(t *testing.T) {
-	for _, mode := range []string{"rules", "ai", "rollback", "protected", "changed", "mount", "no-check", "unhealthy", "starting"} {
+	for _, mode := range []string{"rules", "ai", "rollback", "protected", "changed", "mount", "no-check", "unhealthy", "starting", "ai-simple", "rules-simple", "refused"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("HOME", dir)
@@ -160,17 +160,21 @@ func TestScheduledUpdates(t *testing.T) {
 			repo := strings.Replace(strings.TrimPrefix(reg.URL, "http://"), "127.0.0.1", "localhost", 1) + "/catalog"
 			fixture, _ := filepath.Abs("testdata/lab")
 			script := fmt.Sprintf(`#!/bin/sh
+if [ -f "$HOME/data" ]; then
+ case "$*" in *"format {{json .Mounts}}"*) cat "$HOME/data"; exit;; esac
+fi
 if [ -f "$HOME/status" ]; then
  case "$*" in
   *"docker ps "*) "%s" "$@" | sed "s/Up 2 hours (healthy)/$(cat "$HOME/status")/"; exit;;
  esac
 fi
 case "$*" in
- *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s %s:1.2.0';;
+ *"docker inspect --format {{.Id}} {{.Image}}"*) printf 'aa123 %s %s:1.2.0%%s media_default %%s\n' "$(cat "$HOME/pin" 2>/dev/null)" "$(cat "$HOME/data" 2>/dev/null || echo '[]')";;
  *"docker image inspect"*) echo '%s ["%s@%s"]';;
  "ro "*sha256sum*) echo "hash file";;
  *"{{json .Mounts}}"*) if [ -e "$HOME/mount" ];then echo '[{"Type":"bind","RW":true,"Source":"/mnt/shared","Destination":"/data"}]';else echo '[]';fi;;
  "sh "*) echo write >> "$HOME/writes"
+ if [ -e "$HOME/refused" ];then printf 'Reason: Insufficient backup space\nNothing was changed.\n';exit 1;fi
  if [ -e "$HOME/rollback" ];then echo "Restored and verified previous image.";exit 1;fi
  if [ -e "$HOME/status" ];then echo "Verified exact image and stable container for 30 seconds.";exit;fi
  echo 'Verified exact image and healthy service.';;
@@ -180,6 +184,16 @@ esac
 			bin := filepath.Join(dir, "lab")
 			if err = os.WriteFile(bin, []byte(script), 0700); err != nil {
 				t.Fatal(err)
+			}
+			simple := strings.HasSuffix(mode, "-simple")
+			if simple {
+				// Like Radarr: no health check, its own data, a media folder and a pin.
+				for name, text := range map[string]string{"status": "Up 2 hours", "pin": "@" + local,
+					"data": `[{"Type":"bind","RW":true,"Source":"/srv/media/appdata/catalog","Destination":"/config"},{"Type":"bind","RW":true,"Source":"/mnt/movies","Destination":"/movies"}]`} {
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			var protected []string
 			v := labview.New(bin, "", func() []string { return protected })
@@ -199,15 +213,15 @@ esac
 			now := time.Now()
 			p := store.DefaultPolicy()
 			p.Mode = "rules"
-			if mode == "ai" {
-				p.Mode = mode
+			if strings.HasPrefix(mode, "ai") {
+				p.Mode = "ai"
 			}
 			p.Start = now.Add(-time.Hour).Format("15:04")
 			p.End = now.Add(time.Hour).Format("15:04")
 			p.MinHours = 0
 			p.Services[workload] = "inherit"
 			save := func(confirm bool, status int) {
-				b, _ := json.Marshal(map[string]any{"policy": p, "stateless": confirm})
+				b, _ := json.Marshal(map[string]any{"policy": p, "confirmed": confirm})
 				w := httptest.NewRecorder()
 				s.saveUpdatePolicy(w, httptest.NewRequest("POST", "/", strings.NewReader(string(b))))
 				if w.Code != status {
@@ -227,7 +241,7 @@ esac
 					t.Fatal("unsafe preview", w.Body)
 				}
 			}
-			if mode == "ai" {
+			if strings.HasPrefix(mode, "ai") {
 				rt := &assessmentRuntime{online: true}
 				s.Agents = agent.NewManager(st, nil, rt)
 				c, _ := st.NewConv("daily", "test", "check", "")
@@ -256,7 +270,7 @@ esac
 			if mode == "changed" {
 				os.WriteFile(filepath.Join(dir, "moved"), nil, 0600)
 			}
-			if mode == "rollback" || mode == "mount" {
+			if mode == "rollback" || mode == "mount" || mode == "refused" {
 				os.WriteFile(filepath.Join(dir, mode), nil, 0600)
 			}
 			// A healthy scan must not allow automation if the probe disappeared
@@ -316,6 +330,19 @@ esac
 				writes, _ = os.ReadFile(filepath.Join(dir, "writes"))
 				if string(writes) != "write\n" || !strings.Contains(st.AuditLog(1)[0].Note, "check the application") {
 					t.Fatal("missing manual verification record", string(writes))
+				}
+				return
+			}
+			if mode == "rules-simple" {
+				if len(writes) > 0 || a.History[0].Result != "Held" || !strings.HasPrefix(a.History[0].Detail, "Needs AI managed") {
+					t.Fatal(string(writes), a)
+				}
+				return
+			}
+			if mode == "refused" {
+				// Nothing was changed, so the next window may try again.
+				if string(writes) != "write\n" || a.History[0].Result != "Held" || a.History[0].Detail != "Not started · Insufficient backup space" || len(a.Paused) > 0 {
+					t.Fatal(string(writes), a)
 				}
 				return
 			}

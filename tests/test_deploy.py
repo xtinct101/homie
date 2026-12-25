@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -32,6 +33,8 @@ class Deployment(unittest.TestCase):
         self.fail_backup = False
         self.no_probe = set()
         self.restarts = 0
+        self.real_tar = False
+        self.migrate = None
         for patch in (mock.patch.object(deploy, 'run', self.run_command),
                       mock.patch.object(deploy.time, 'sleep'),
                       mock.patch.object(deploy, 'BACKUPS', self.backups)):
@@ -47,9 +50,13 @@ class Deployment(unittest.TestCase):
         if cmd[0] == 'tar':
             if self.fail_backup:
                 raise RuntimeError('archive error')
+            if self.real_tar:
+                subprocess.run(cmd, check=True, capture_output=True)
             return ''
         if cmd[1] == 'compose':
             if 'ps' in cmd:
+                if any('up' in c for c in self.events):
+                    return 'current'
                 return 'original' if '-aq' in cmd else 'current'
             if 'config' in cmd:
                 if '--hash' in cmd:
@@ -63,6 +70,8 @@ class Deployment(unittest.TestCase):
                 self.assertIn('--no-deps', cmd)
                 self.assertIn('never', cmd)
                 self.current = self.tags[self.file.read_text().split('"')[1]]
+                if self.migrate and self.current == 'after':
+                    self.migrate()
                 return ''
         if cmd[1] == 'tag':
             self.tags[cmd[3]] = self.tags.get(cmd[2], cmd[2])
@@ -77,7 +86,9 @@ class Deployment(unittest.TestCase):
                                         'com.docker.compose.service': 'app',
                                         'com.docker.compose.project': 'media',
                                         'com.docker.compose.config-hash': 'hash'}),
-                                    State=dict(ExitCode=0, Running=(cmd[-1] != 'original' or ('docker', 'stop', '-t', '60', 'original') not in self.events),
+                                    State=dict(ExitCode=0, Running=self.events[::-1].index(('docker', 'stop', '-t', '60', cmd[-1])) >
+                                               next(i for i, c in enumerate(self.events[::-1] + [('up',)]) if 'up' in c)
+                                               if ('docker', 'stop', '-t', '60', cmd[-1]) in self.events else True,
                                                Status='running', StartedAt='start',
                                                Health=dict(Status='healthy' if healthy else 'unhealthy')))
             if image in self.no_probe:
@@ -197,14 +208,153 @@ class Deployment(unittest.TestCase):
         self.assertFalse(any('up' in c for c in self.events))
         self.assertEqual(self.file.read_text(), self.original)
 
-    def test_never_downgrade_migrated_data(self):
+    def seed(self):
+        """Real files, archived with the real tar."""
         self.writable()
+        self.real_tar = True
+        data = Path(self.mounts[0]['Source'])
+        (data / 'db').write_text('schema 1')
+        (data / 'logs').mkdir()
+        (data / 'logs/app.log').write_text('started')
+        (data / 'link').symlink_to('logs')
+        return data
+
+    def migrate_data(self):
+        data = Path(self.mounts[0]['Source'])
+        (data / 'db').write_text('schema 2')
+        (data / 'db-new').write_text('new')
+        (data / 'logs/app.log').unlink()
+
+    def test_failure_restores_data_with_old_image(self):
+        data = self.seed()
+        self.migrate = self.migrate_data
         self.fail = True
         with self.assertRaisesRegex(deploy.Refused, 'health'):
             deploy.deploy(self.plan)
-        self.assertEqual(self.current, 'after')
+        self.assertEqual(self.current, 'before')
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertEqual((data / 'db').read_text(), 'schema 1')
+        self.assertEqual((data / 'logs/app.log').read_text(), 'started')
+        self.assertEqual(sorted(f.name for f in data.iterdir()), ['db', 'link', 'logs'])
+        self.assertEqual(os.readlink(data / 'link'), 'logs')
+        ups = [i for i, c in enumerate(self.events) if 'up' in c]
+        extract = next(i for i, c in enumerate(self.events) if '-xpf' in c)
+        self.assertLess(ups[0], self.events.index(('docker', 'stop', '-t', '60', 'current')))
+        self.assertLess(self.events.index(('docker', 'stop', '-t', '60', 'current')), extract)
+        self.assertLess(extract, ups[1])
+
+    def test_clearing_data_does_not_follow_links(self):
+        with tempfile.TemporaryDirectory() as outside, tempfile.TemporaryDirectory() as data:
+            kept = Path(outside, 'keep')
+            kept.touch()
+            Path(data, 'link').symlink_to(outside)
+            Path(data, 'folder').mkdir()
+            Path(data, 'folder/link').symlink_to(outside)
+            deploy.restore(data, 'archive')  # tar is simulated here
+            self.assertEqual(os.listdir(data), [])
+            self.assertTrue(kept.exists())
+
+    def test_old_image_never_runs_on_unrestored_data(self):
+        data = self.seed()
+        self.migrate = self.migrate_data
+        self.fail = True
+        output = mock.Mock()
+        with mock.patch.object(deploy, 'checksum', side_effect=['good', 'damaged']), \
+                mock.patch.object(deploy, 'say', output), \
+                self.assertRaisesRegex(deploy.Refused, 'backup changed'):
+            deploy.deploy(self.plan)
         self.assertEqual(sum('up' in c for c in self.events), 1)
-        self.assertTrue(any('--compare' in c for c in self.events))
+        self.assertEqual((data / 'db').read_text(), 'schema 2')  # nothing deleted
+        self.assertIn('Automatic recovery failed', output.call_args.args[0])
+
+    def test_success_keeps_data_and_backup(self):
+        data = self.seed()
+        self.migrate = self.migrate_data
+        deploy.deploy(self.plan)
+        self.assertEqual((data / 'db').read_text(), 'schema 2')
+        self.assertEqual(len(list(self.backups.glob('*/data-0.tar'))), 1)
+        self.assertFalse(list(self.backups.glob('*/verified')))
+
+    def test_media_folder_is_left_alone(self):
+        self.seed()
+        media = self.file.parent / 'library'
+        media.mkdir()
+        self.mounts.append(dict(Source=str(media), Type='bind', Destination='/movies', RW=True))
+        self.plan['mounts'].append(dict(type='bind', destination='/movies', supported=False, external=True,
+                                        source_hash=hashlib.sha256(str(media).encode()).hexdigest()))
+        self.fail = True
+        with self.assertRaises(deploy.Refused):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'before')
+        self.assertFalse(any(c[0] in ('tar', 'du') and str(media) in map(str, c) for c in self.events))
+
+    def test_library_inside_app_data_is_refused(self):
+        data = self.seed()
+        (data / 'movies').mkdir()
+        self.mounts.append(dict(Source=str(data / 'movies'), Type='bind', Destination='/movies', RW=True))
+        self.plan['mounts'].append(dict(type='bind', destination='/movies', supported=False, external=True,
+                                        source_hash=hashlib.sha256(str(data / 'movies').encode()).hexdigest()))
+        with self.assertRaisesRegex(deploy.Refused, 'Shared data'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('stop' in c for c in self.events))
+
+    def test_automatic_size_limit_applies_before_stopping(self):
+        self.seed()
+        self.plan['automatic'] = True
+        with mock.patch.object(deploy, 'AUTOMATIC_LIMIT', 5), self.assertRaisesRegex(deploy.Refused, '10 GB'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('stop' in c for c in self.events))
+        self.assertFalse(list(self.backups.iterdir()))
+
+    def test_automatic_backups_are_pruned(self):
+        self.plan['automatic'] = True
+        for i, extra in enumerate([{}, {}, {}, {'service': 'other'}, {'automatic': False}, {'failed': True}]):
+            folder = self.backups / ('old-%d' % i)
+            folder.mkdir(parents=True)
+            (folder / 'plan.json').write_text(json.dumps({**self.plan, **extra}))
+            if 'failed' not in extra:
+                (folder / 'verified').touch()
+                os.utime(folder / 'verified', (i, i))
+        self.backups.chmod(0o700)
+        with mock.patch.object(deploy.subprocess, 'run'):
+            deploy.deploy(self.plan)
+        left = {f.name for f in self.backups.iterdir()}
+        self.assertTrue({'old-1', 'old-2', 'old-3', 'old-4', 'old-5'} <= left)
+        self.assertNotIn('old-0', left)
+        self.assertEqual(len(left), 6)
+
+    def web(self, results):
+        self.plan['runtime_only'] = True
+        self.no_probe = {'before', 'after'}
+        return mock.patch.multiple(deploy, web_ports=mock.Mock(return_value=[80, 9000]),
+                                   answers=mock.Mock(side_effect=results))
+
+    def test_web_page_must_come_back(self):
+        # Port 80 answers before the update and port 9000 never does.
+        answer = lambda item, port: port == 80 and item['Image'] == 'before'
+        with self.web(answer), self.assertRaisesRegex(deploy.Refused, 'did not come back'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'before')
+
+    def test_slow_web_page_is_waited_for(self):
+        with self.web([True, False, False, False, True, True]), mock.patch('builtins.print') as output:
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'after')
+        self.assertIn('Web page responded on container port 80.', output.call_args.args[0])
+
+    def test_lost_connection_does_not_undo_a_good_update(self):
+        self.seed()
+        with mock.patch('builtins.print', side_effect=BrokenPipeError):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'after')
+
+    def test_refusal_says_nothing_changed(self):
+        self.file.write_text('image: ${APP_VERSION}')
+        with mock.patch.object(deploy, 'touched', False), mock.patch.object(deploy.sys, 'argv', ['', json.dumps(self.plan)]), \
+                mock.patch.object(deploy.signal, 'signal'), mock.patch.object(deploy, 'say') as output:
+            self.assertEqual(deploy.main(), 1)
+        self.assertEqual(output.call_args_list[-1], mock.call('Nothing was changed.'))
+        self.assertEqual(output.call_args_list[0].args[0], 'Reason:')
 
     def test_dedicated_app_directory_and_include(self):
         root = self.file.parent
@@ -233,8 +383,11 @@ class Deployment(unittest.TestCase):
         with self.assertRaisesRegex(deploy.Refused, 'Mounts changed'):
             deploy.deploy(self.plan)
         self.plan['mounts'][0]['destination'] = '/media'
-        with self.assertRaisesRegex(deploy.Refused, 'custom backup'):
-            deploy.deploy(self.plan)
+        with tempfile.TemporaryDirectory() as other:  # outside the project
+            self.mounts[0]['Source'] = str(Path(other).resolve())
+            self.plan['mounts'][0]['source_hash'] = hashlib.sha256(self.mounts[0]['Source'].encode()).hexdigest()
+            with self.assertRaisesRegex(deploy.Refused, 'custom backup'):
+                deploy.deploy(self.plan)
         self.assertFalse(any('stop' in c or 'pull' in c for c in self.events))
 
     def test_include_outside_project_is_refused(self):

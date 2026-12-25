@@ -35,6 +35,7 @@ type Action struct {
 	Revision  string  `json:"revision,omitempty"`
 	Content   *string `json:"content,omitempty"`
 	Do        string  `json:"do"`
+	Automatic bool    `json:"-"` // set by scheduled maintenance only
 }
 
 // Plan works out the command for an action from the current snapshot.

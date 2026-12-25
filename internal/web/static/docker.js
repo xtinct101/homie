@@ -459,9 +459,9 @@ function imageUpdates(lab, cs, matches, refresh, scanControl) {
         h('div', {}, u.tag, h('div', {}, short(u.digest)), u.first_seen ? muted('Seen ' + ago(u.first_seen)) : null),
         h('div', {}, badge(u.change, major ? 'r' : 'a'),
           h('div', {}, muted(auto.paused?.[x.workload] ? 'Automation paused' :
-            !blocked && (!c.health || c.health === 'none') ? 'Manual only · no health check' :
-            !blocked && c.health !== 'healthy' ? 'Waiting for healthy status' :
-            x.manual || major || (mode === 'rules' && u.change !== 'Patch') || u.change === 'Digest changed' ? 'Manual review' :
+            !blocked && c.health && c.health !== 'none' && c.health !== 'healthy' ? 'Waiting for healthy status' :
+            x.manual || major || (mode === 'rules' && u.change !== 'Patch') || u.change === 'Digest changed' ? 'Manual review' + (x.manual ? ' · ' + x.manual : '') :
+            mode === 'rules' && x.ai_only ? 'Needs AI managed' :
             mode === 'ai' ? 'AI managed' : mode === 'rules' ? 'Patch rule' : 'Manual')),
           recommendation ? h('div', {}, h('strong', {}, vote.decision.replaceAll('_', ' ')), ' · ', vote.reason, ' ',
             vote.source ? h('a', { href: vote.source, target: '_blank', rel: 'noopener noreferrer', class: 'resource' }, 'Evidence') : null) : null,
@@ -495,6 +495,13 @@ function imageUpdates(lab, cs, matches, refresh, scanControl) {
   ];
 }
 
+// The scan names what an app needs. Say what AI managed does about it.
+const aiCare = (list) => list.split(' · ').map((x) => ({
+  'Writable data': 'Backs up app data first',
+  'No Docker health check': 'Checks that it stays up and its web page responds',
+  'Pinned by digest': 'Stays pinned',
+})[x] || x).join(' · ');
+
 async function loadUpdatePolicy(box) {
   set(box, muted('Reading the last registry scan…'));
   let lab;
@@ -513,43 +520,50 @@ async function loadUpdatePolicy(box) {
   const age = h('input', { class: 'field', type: 'number', min: 0, max: 720, value: p.min_hours });
   const research = toggle('Daily release research', p.research);
   const notify = toggle('Update notifications', p.notify);
-  const confirmSafe = toggle('Confirm stateless services', false);
+  const confirmSafe = toggle('Confirm unattended updates', false);
   const services = new Map();
   const resumes = new Map();
   const inventory = new Map((lab.scan?.checks || []).filter((x) => x.workload).map((x) => [x.workload,x]));
   const rows = [];
+  const notes = [];
   for (const id of new Set([...Object.keys(p.services || {}), ...Object.keys(paused), ...inventory.keys()])) {
     const x = inventory.get(id);
     const issue = !x ? 'Missing from current scan' : x.manual || x.excluded || x.problem;
+    const care = h('div');
     const label = id.split('/').slice(1,4).join(' / ');
     const control = select(label, [['manual','Manual'],['inherit','Use global mode'],...choices.slice(1)], p.services?.[id] || 'manual');
     services.set(id, control);
+    notes.push(() => {
+      const effective = control.value === 'inherit' ? mode.value : control.value;
+      set(care, issue || !x?.ai_only ? null : muted(effective === 'rules' ? 'Held in Rules based · ' + x.ai_only : aiCare(x.ai_only)));
+    });
     const resume = toggle('Clear pause on ' + label, false);
     if (paused[id]) resumes.set(id, resume);
     rows.push(h('div', {class:'spread policy-service'},
       h('div', {}, h('strong', {}, label), h('div', {}, muted(x?.image || id)),
-        issue ? muted(issue) : null,
+        issue ? muted(issue) : care,
         paused[id] ? h('label', {class:'row'}, resume, 'Clear pause · ' + paused[id]) : null),
       issue && !p.services?.[id] ? muted('Manual only') : control));
   }
   const description = h('p', {class:'mu small'});
   const safety = h('label', {class:'box modeopt'}, confirmSafe,
-    h('span', {}, 'I authorize unattended updates for the selected services. They are stateless, safe to restart in this window and safe to roll back, including external dependencies.'));
+    h('span', {}, 'I authorize unattended updates for the selected services. They can restart in this window. If an update fails its checks, Homie may restore the old version and the app’s own data from just before the update. Media folders and external databases are not backed up.'));
   const save = button('Save policy', 'p', async () => {
     const selected = {};
     for (const [id,el] of services) if (el.value !== 'manual') selected[id] = el.value;
-    if (!safety.hidden && !confirmSafe.checked) throw new Error('Confirm the selected services are safe to roll back.');
+    if (!safety.hidden && !confirmSafe.checked) throw new Error('Confirm the unattended updates first.');
     if (age.value === '' || !age.checkValidity()) throw new Error('Enter a waiting period from 0 to 720 hours.');
     await api('POST', '/api/updates/policy', {
       policy: { revision: p.revision, mode: mode.value, scan_hours: +interval.value, min_hours: +age.value,
         start: start.value, end: end.value, notify: notify.checked, research: research.checked, services: selected },
-      stateless: confirmSafe.checked, resume: [...resumes].filter(([,el]) => el.checked).map(([id]) => id)
+      confirmed: confirmSafe.checked, resume: [...resumes].filter(([,el]) => el.checked).map(([id]) => id)
     });
     S.lab = null;
     toast('Update policy saved');
     await loadUpdatePolicy(box);
   });
   const draw = () => {
+    notes.forEach((note) => note());
     const n = [...services.values()].filter((el) => el.value !== 'manual').length;
     safety.hidden = mode.value === 'manual' || !n;
     confirmSafe.checked = false;
@@ -560,14 +574,14 @@ async function loadUpdatePolicy(box) {
   box.onchange = (e) => { if (e.target !== confirmSafe) draw(); };
   set(box,
     h('div', {class:'spread'}, h('h2', {}, 'Container updates'), jump('View updates', 'docker/updates')),
-    h('p', {class:'mu small'}, 'AI managed allows patches and minor releases after a clean daily check and a positive recommendation. Rules based allows patches without AI. Major releases and digest-only changes always require review.'),
+    h('p', {class:'mu small'}, 'AI managed allows patches and minor releases after a clean daily check and a positive recommendation. Rules based allows patches without AI, only for services with a passing health check and no writable data. Major releases and tags such as latest always require review.'),
     h('div',{class:'policy-grid'},field('Deployment mode',mode),field('Check every',interval),field('Wait after detection (hours)',age),
       field('Window opens',start),field('Window closes',end),field('Server time zone',h('span',{},lab.zone))),
     h('label',{class:'row'},research,'Research releases during daily checks'),
     h('label',{class:'row'},notify,'Send update summaries and urgent reviews'),
     description,
     h('h2',{}, 'Service permissions'),
-    muted('Only healthy Compose services without writable mounts qualify. Failed updates pause that service until reviewed.'),
+    muted('AI managed covers apps with their own data, without a health check or pinned by digest. Failed updates pause that service until reviewed.'),
     rows.length ? rows : h('p', {}, 'No services found. ', jump('Run a registry scan', 'docker/updates')),
     safety, actions(save, muted('Saving clears previous AI decisions.'))
   );
@@ -581,10 +595,10 @@ function updateReviewDetails(plan) {
   return h('div', { class: 'review-update' },
     d.runtime_only && !plan.blocked?.length ? h('div', {class:'note'},
       h('strong', {}, 'No Docker health check'),
-      h('div', {}, 'Homie will verify the image and watch for stops or restarts for 30 seconds. A running container can still be unable to serve requests. Automatic updates stay off for this service.')) : null,
+      h('div', {}, 'Homie checks that the container stays up for 30 seconds and that its web page responds, if it has one. An app can still be broken inside, so try it yourself.')) : null,
     mounts.length ? h('section', {}, h('h3', {}, 'Writable data'),
       mounts.map((m) => h('div', { class: 'spread' },
-        h('code', {}, m.destination), badge(m.supported ? 'Archive before update' : 'Backup plan needed', m.supported ? 'g' : 'a'))),
+        h('code', {}, m.destination), badge(m.supported ? 'Backed up first' : m.external ? 'Not backed up' : 'Backup plan needed', m.supported || m.external ? 'g' : 'a'))),
       muted('Before deployment, Homie checks for shared data and available space. Backups stay on the guest.')) : null,
     plan.blocked?.length ? h('div', {class:'note'}, h('strong',{}, 'Deployment blocked'),
       plan.blocked.map((reason) => h('div', {}, reason))) : null,

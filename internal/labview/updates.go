@@ -43,7 +43,8 @@ type Review struct {
 }
 
 type ImageCheck struct {
-	Manual     string      `json:"manual,omitempty"`
+	Manual     string      `json:"manual,omitempty"`  // why no schedule may update it
+	AIOnly     string      `json:"ai_only,omitempty"` // why only AI managed may update it
 	Workload   string      `json:"workload,omitempty"`
 	ID         string      `json:"id"`
 	Host       int         `json:"host"`
@@ -372,6 +373,13 @@ func (v *View) scanImages(parent context.Context) (result error) {
 			continue
 		}
 		installed := v.installedImages(ctx, g.ID, ids)
+		// Recreating a container cuts off the ones that borrow its network.
+		lender := map[string]bool{}
+		for _, im := range installed {
+			if id, ok := strings.CutPrefix(im.Network, "container:"); ok {
+				lender[id] = true
+			}
+		}
 		for _, c := range l.Containers {
 			if c.GuestID != g.ID || c.State != "running" {
 				continue
@@ -387,27 +395,47 @@ func (v *View) scanImages(parent context.Context) (result error) {
 				x.Image = im.Ref
 				x.ImageID = im.ID
 				ref, parseErr := registry.Parse(im.Ref)
+				var care []string
+				pinned := false
 				if pin, _, err := registry.ParsePinned(im.Ref); err == nil {
-					// Keep the pin under the owner's control: never unattended.
-					ref = pin
-					x.Manual = "Pinned by digest"
+					ref, parseErr, pinned = pin, nil, true
+					care = append(care, "Pinned by digest")
 				}
 				if parseErr == nil && c.Stack != "" && c.Service != "" {
-					switch {
-					case im.Writable:
-						x.Manual = "Writable data"
-					case c.Health == "" || c.Health == "none":
-						x.Manual = "No Docker health check"
-					case c.Health != "healthy":
-						x.Manual = "Passing health check required"
-					case !registry.Versioned(ref.Tag):
-						x.Manual = "Tracking tag"
-					}
+					dir := ""
 					for _, project := range l.Stacks {
-						if project.GuestID == g.ID && project.Name == c.Stack && project.Protected {
-							x.Manual = "Protected project"
+						if project.GuestID == g.ID && project.Name == c.Stack {
+							dir = project.Dir
+							if project.Protected {
+								x.Manual = "Protected project"
+							}
 						}
 					}
+					if c.Health == "" || c.Health == "none" {
+						care = append(care, "No Docker health check")
+					}
+					mounts, err := reviewMounts(im.Mounts, dir)
+					if len(mounts) > 0 {
+						care = append(care, "Writable data")
+					}
+					switch {
+					case x.Manual != "":
+					case err != nil:
+						x.Manual = "Data mounts unknown"
+					case c.Health != "" && c.Health != "none" && c.Health != "healthy":
+						x.Manual = "Passing health check required"
+					case lender[c.ID]:
+						x.Manual = "Other containers use its network"
+					// A bare digest gets its version from the registry below.
+					case !registry.Versioned(ref.Tag) && !(pinned && ref.Tag == ""):
+						x.Manual = "Tracking tag"
+					}
+					for _, m := range mounts {
+						if x.Manual == "" && !m.Supported && !m.External {
+							x.Manual = "No safe backup for " + m.Destination
+						}
+					}
+					x.AIOnly = strings.Join(care, " · ")
 					x.Workload = fmt.Sprintf("%d/%s/%s/%s/%s/%s", g.ID, g.Name, c.Stack, c.Service, ref.Registry, ref.Repo)
 				}
 				repo := ref.Registry + "/" + ref.Repo
@@ -490,25 +518,26 @@ func (v *View) scanImages(parent context.Context) (result error) {
 }
 
 type installedImage struct {
-	Writable bool
-	ID, Ref  string
-	Digests  []string
-	Label    string // version the image says it is, unverified
+	ID, Ref string
+	Network string
+	Mounts  string // JSON as Docker reports it
+	Digests []string
+	Label   string // version the image says it is, unverified
 }
 
 // Join by IDs even when one container disappears during a batch.
 func (v *View) installedImages(ctx context.Context, host int, ids []string) map[string]installedImage {
 	base := []string{"ro", strconv.Itoa(host), "--", "docker"}
-	data, _ := v.Out(ctx, append(append(base, "inspect", "--format", "{{.Id}} {{.Image}} {{.Config.Image}} {{range .Mounts}}{{if .RW}}w{{end}}{{end}}"), ids...)...)
+	data, _ := v.Out(ctx, append(append(base, "inspect", "--format", "{{.Id}} {{.Image}} {{.Config.Image}} {{.HostConfig.NetworkMode}} {{json .Mounts}}"), ids...)...)
 	images := map[string]installedImage{}
 	result := map[string]installedImage{}
 	var keys []string
 	for line := range strings.Lines(data) {
-		f := strings.Fields(line)
-		if (len(f) != 3 && len(f) != 4) || !shaDigest.MatchString(f[1]) {
+		f := strings.SplitN(strings.TrimSpace(line), " ", 5)
+		if len(f) != 5 || !shaDigest.MatchString(f[1]) {
 			continue
 		}
-		result[f[0]] = installedImage{ID: f[1], Ref: f[2], Writable: len(f) == 4}
+		result[f[0]] = installedImage{ID: f[1], Ref: f[2], Network: f[3], Mounts: f[4]}
 		if _, ok := images[f[1]]; !ok {
 			images[f[1]] = installedImage{}
 			keys = append(keys, f[1])
