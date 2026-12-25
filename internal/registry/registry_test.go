@@ -40,6 +40,49 @@ func TestNewer(t *testing.T) {
 	}
 }
 
+func TestNewerBuildsAndPrefixes(t *testing.T) {
+	tags := []string{"7.0.3.10918-ls9", "7.0.3.10918-ls330", "7.0.3.10918-ls331", "7.1.2.11103-ls332", "7.1.2", "7.1.2-develop",
+		"develop-7.2.0.1-ls44", "version-7.1.2.11103", "release-7.1.2.11103", "arm64v8-7.1.2.11103-ls400"}
+	for from, want := range map[string]string{
+		"7.0.3.10918-ls330":   "7.1.2.11103-ls332",
+		"7.1.2.11103-ls332":   "",
+		"version-7.0.3.10918": "version-7.1.2.11103",
+		"release-7.0.3.10918": "release-7.1.2.11103",
+	} {
+		if minor, major := Newer(from, tags); minor != want || major != "" {
+			t.Errorf("%s: %q %q", from, minor, major)
+		}
+	}
+	if got := LatestPatch("7.0.3.10918-ls9", tags); got != "7.0.3.10918-ls331" {
+		t.Error(got)
+	}
+}
+
+func TestSample(t *testing.T) {
+	tags := []string{"2026122103", "2026122104", "2026122105", "10.11.4", "10.11.5", "10.11.5-alpine", "10.12.0-rc1", "latest"}
+	if got := strings.Join(Sample(tags, 4), " "); got != "2026122105 10.11.5 10.11.5-alpine 2026122104" {
+		t.Error(got)
+	}
+	if got := Sample(tags, 50); len(got) != 6 {
+		t.Error(got)
+	}
+}
+
+func TestParsePinned(t *testing.T) {
+	for in, want := range map[string]string{
+		"team/app@sha256:abc":             "registry-1.docker.io/team/app:",
+		"localhost:5000/app@sha256:abc":   "localhost:5000/app:",
+		"ghcr.io/team/app:1.2@sha256:abc": "ghcr.io/team/app:1.2",
+	} {
+		if r, d, err := ParsePinned(in); err != nil || r.String() != want || d != "sha256:abc" {
+			t.Errorf("%s: %v %s %v", in, r, d, err)
+		}
+	}
+	if _, _, err := ParsePinned("app:1.2"); err == nil {
+		t.Error("no digest")
+	}
+}
+
 func TestDigestWithToken(t *testing.T) {
 	var auth *httptest.Server
 	reg := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -183,7 +183,9 @@ def deploy_locked(p, files):
             require(src.resolve() != peer and peer not in src.resolve().parents
                     and src.resolve() not in peer.parents, 'Shared data needs a custom backup')
 
-    repo = p['to'].rsplit(':', 1)[0] if ':' in p['to'].split('/')[-1] else p['to']
+    name, _, pin = p['to'].partition('@')
+    require(not pin or pin == p['target'], 'Invalid target')
+    repo = name.rsplit(':', 1)[0] if ':' in name.split('/')[-1] else name
     target = repo + '@' + p['target']
     run('docker', 'pull', target)
     image = inspect('image', target)
@@ -230,8 +232,9 @@ def deploy_locked(p, files):
             replace(changed, replacement)
             edited = True
         require(model() == expected, 'Unexpected Compose changes')
-        run('docker', 'tag', image['Id'], p['to'])
-        tagged = True
+        if not pin:  # A digest already names one image and can't be tagged.
+            run('docker', 'tag', image['Id'], p['to'])
+            tagged = True
         require(inspect('image', p['to'])['Id'] == image['Id'], 'Target moved')
         started = True
         apply(image['Id'])
@@ -254,7 +257,8 @@ def deploy_locked(p, files):
             unchanged()
             entry['image'] = p['from']
             require(model() == expected, 'Configuration changed during recovery')
-            run('docker', 'tag', p['old_id'], p['from'])
+            if '@' not in p['from']:
+                run('docker', 'tag', p['old_id'], p['from'])
             apply(p['old_id'])
             print('Restored and verified previous image.', flush=True)
         raise

@@ -414,7 +414,7 @@ function imageUpdates(lab, cs, matches, refresh, scanControl) {
   const checks = scan.checks || [];
   const stale = lab.stale || scan.error || !scan.at || Date.now() - scan.at >= 43200000;
   const byId = new Map(checks.map((x) => [x.id, x]));
-  const pending = [], held = [], coverage = [];
+  const pending = [], held = [], failed = [], coverage = [];
   const decide = async (key, action) => {
     await api('POST', '/api/updates', { key, action });
     await refresh();
@@ -425,10 +425,10 @@ function imageUpdates(lab, cs, matches, refresh, scanControl) {
     const x = byId.get(c.id);
     const name = h('div', {}, jump(c.name, 'docker/container/' + c.guest_id + '/' + c.id),
       h('div', {}, muted([c.guest, c.stack].filter(Boolean).join(' / '))));
-    const current = h('div', {}, x?.image || c.image, h('div', {}, short(x?.local)));
+    const current = h('div', {}, x?.image || c.image, h('div', {}, x?.version ? 'Version ' + x.version + ' ' : '', short(x?.local)));
     const problem = x?.excluded || x?.problem || (!x ? 'Awaiting scan' : '');
     if (problem || !x?.candidates?.length) {
-      coverage.push([name, current, problem || (stale ? 'Stale' : 'No change detected')]);
+      (x?.problem ? failed : coverage).push([name, current, problem || (stale ? 'Stale' : 'No change detected')]);
     }
     for (const u of x?.candidates || []) {
       const paused = u.skip || u.until > Date.now();
@@ -474,7 +474,7 @@ function imageUpdates(lab, cs, matches, refresh, scanControl) {
     }
   }
   for (const x of checks) {
-    if (!x.id && matches(x.name, x.host)) coverage.push([x.name, '—', x.problem]);
+    if (!x.id && matches(x.name, x.host)) failed.push([x.name, '—', x.problem]);
   }
   const columns = ['Container', 'Running', 'Available', 'Impact', 'Actions'];
   return [
@@ -484,12 +484,14 @@ function imageUpdates(lab, cs, matches, refresh, scanControl) {
       scanControl.element),
     Object.keys(auto.paused || {}).length ? h('div', {class:'note'}, 'Automatic updates paused for ', Object.keys(auto.paused).length, ' service(s). ', jump('Review', 'settings/updates')) : null,
     stale ? h('div', { class: 'note' }, scan.error || 'Awaiting fresh inventory and registry results.') : null,
-    resourceTable((stale ? 'Previous scan · ' : 'Available · ') + pending.length, columns, pending, 'No matching changes to review.', 'updates-list'),
+    resourceTable((stale ? 'Previous scan · ' : 'Available · ') + pending.length, columns, pending,
+      failed.length ? 'No updates found, but some images couldn’t be checked. See below.' : 'No matching changes to review.', 'updates-list'),
+    failed.length ? resourceTable('Couldn’t check · ' + failed.length, ['Container', 'Image', 'Reason'], failed) : null,
     held.length ? resourceTable('Deferred or skipped', columns, held, '', 'updates-list') : null,
     history.length ? resourceTable('Maintenance history', ['Service', 'When', 'Mode', 'Result', 'Details'],
       history.map((e) => [e.service.split('/').slice(1,4).join(' / ') + (e.tag ? ' · ' + e.tag : ''), when(e.at),
         e.mode === 'ai' ? 'AI' : 'Rules', badge(e.result, e.result === 'Verified' ? '' : e.result === 'Held' ? 'a' : 'r'), e.detail]), '', 'updates-list') : null,
-    coverage.length ? resourceTable('Other results and incomplete checks', ['Container', 'Image', 'Result'], coverage) : null,
+    coverage.length ? resourceTable('No update found or not checked', ['Container', 'Image', 'Result'], coverage) : null,
   ];
 }
 
