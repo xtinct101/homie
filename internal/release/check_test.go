@@ -39,7 +39,7 @@ func TestReleaseOrderingAndNotifications(t *testing.T) {
 			}
 			return reply(200, releases)
 		})
-		st, err := c.Check(ctx, nil, send)
+		st, err := c.Check(ctx, send)
 		if err != nil || st.Error != "" || st.Installed != version || st.Available != (version == "v2.9.10") || st.Development != (version == "dev") || st.Latest != "v2.10.0" || st.Notes != "Fixes" || st.URL != downloads+"/tag/v2.10.0" || st.Package != "homie-v2.10.0-linux-amd64.tar.gz" {
 			t.Fatal(st, err)
 		}
@@ -51,12 +51,12 @@ func TestReleaseOrderingAndNotifications(t *testing.T) {
 	c.client.Transport = transport(func(*http.Request) *http.Response {
 		return reply(200, strings.ReplaceAll(releases, "v2.10.0", "v2.11.0"))
 	})
-	result, err := c.Check(ctx, nil, func(st Status) error { return errors.New("delivery failed") })
+	result, err := c.Check(ctx, func(st Status) error { return errors.New("delivery failed") })
 	if err != nil || result.DeliveryError == "" {
 		t.Fatal("expected delivery failure")
 	}
-	c.Check(ctx, nil, send)
-	c.Check(ctx, nil, send)
+	c.Check(ctx, send)
+	c.Check(ctx, send)
 	if sends != 2 {
 		t.Fatal("failed delivery not retried exactly once", sends)
 	}
@@ -66,35 +66,25 @@ func TestAccessAndFailure(t *testing.T) {
 	dir := t.TempDir()
 	c := New(dir, "v2.0.0")
 	ctx := context.Background()
+	// A token saved by an earlier version is neither sent nor kept.
 	token := "mock-secret"
+	saved := filepath.Join(dir, "release-token")
+	os.WriteFile(saved, []byte(token), 0600)
 	c.client.Transport = transport(func(r *http.Request) *http.Response {
-		if r.Header.Get("Authorization") != "Bearer "+token {
-			return reply(404, "private")
+		if r.Header.Get("Authorization") != "" {
+			t.Error("sent a saved token")
 		}
 		return reply(200, "[]")
 	})
-	st, err := c.Check(ctx, nil, nil)
-	if err != nil || st.Error == "" || st.Successful != 0 {
+	st, err := c.Check(ctx, nil)
+	if err != nil || st.Error != "" || st.Successful == 0 || st.Latest != "" {
 		t.Fatal(st, err)
 	}
-	st, err = c.Check(ctx, &token, nil)
-	if err != nil || st.Error != "" || st.Successful == 0 || st.Latest != "" || !st.Connected {
-		t.Fatal(st, err)
-	}
-	fi, err := os.Stat(c.tokenPath())
-	if err != nil || fi.Mode().Perm() != 0600 {
-		t.Fatal("token permissions", err)
-	}
-	bad := "other"
-	if _, err := c.Check(ctx, &bad, nil); err == nil {
-		t.Fatal("invalid token saved")
-	}
-	b, _ := os.ReadFile(c.tokenPath())
-	if string(b) != token {
-		t.Fatal("lost previous credential")
+	if _, err := os.Stat(saved); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("kept the unused token", err)
 	}
 	c.client.Transport = transport(func(*http.Request) *http.Response { return reply(200, releases) })
-	good, _ := c.Check(ctx, nil, nil)
+	good, _ := c.Check(ctx, nil)
 	for _, code := range []int{200, 401, 403, 404, 429, 500, 302} {
 		c.client.Transport = transport(func(*http.Request) *http.Response {
 			res := reply(code, token)
@@ -103,22 +93,10 @@ func TestAccessAndFailure(t *testing.T) {
 			}
 			return res
 		})
-		st, err = c.Check(ctx, nil, nil)
+		st, err = c.Check(ctx, nil)
 		if err != nil || st.Error == "" || st.Successful != good.Successful || st.Latest != good.Latest {
 			t.Fatal(code, st, err)
 		}
-	}
-	b, _ = os.ReadFile(filepath.Join(dir, "homie-release.json"))
-	if strings.Contains(string(b), token) {
-		t.Fatal("token leaked")
-	}
-	remove := ""
-	st, err = c.Check(ctx, &remove, nil)
-	if err != nil || st.Connected || st.Latest != "" {
-		t.Fatal(st, err)
-	}
-	if _, err := os.Stat(c.tokenPath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal(err)
 	}
 }
 
@@ -135,7 +113,7 @@ func TestPagesUseFixedHost(t *testing.T) {
 		}
 		return reply(200, releases)
 	})
-	st, err := c.Check(context.Background(), nil, nil)
+	st, err := c.Check(context.Background(), nil)
 	if err != nil || !st.Available {
 		t.Fatal(st, err)
 	}

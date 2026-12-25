@@ -51,7 +51,7 @@ def updated_source(files, old, new):
         return None, None
     # Only literal, unambiguous references. Validate the resulting model too.
     pattern = re.compile(r'''(?m)^([ \t]*image:[ \t]*)(["']?)''' +
-                         re.escape(old) + r'''\2([ \t]*(?:#.*)?)$''')
+                         re.escape(old) + r'''\2([ \t]*(?:#.*)?\r?)$''')
     matches = []
     for path in files:
         text, count = pattern.subn(lambda m: m[1] + m[2] + new + m[2] + m[3],
@@ -61,6 +61,22 @@ def updated_source(files, old, new):
             matches.append((path, text.encode()))
     require(len(matches) == 1, 'Use the Compose editor for included, variable or shared version references')
     return matches[0]
+
+
+def included(text, name):
+    """Count the entries of the top-level include list that name compose/NAME,
+    plain or as "path:", with or without quotes and a comment after it."""
+    entry = re.compile(r'''\s*-\s+(?:path:\s+)?(["']?)(?:\./)?compose/''' + re.escape(name) + r'''\1(?:\s+#.*|\s*)''')
+    in_list = False
+    matches = 0
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if not line[0].isspace() and not re.match(r'-\s', line):
+            in_list = re.fullmatch(r'include:(?:\s+#.*|\s*)', line) is not None
+        elif in_list and entry.fullmatch(line):
+            matches += 1
+    return matches
 
 
 def deploy(p):
@@ -144,17 +160,7 @@ def deploy_locked(p, files):
             and entry.get('scale', 1) == 1 and entry.get('deploy', {}).get('replicas', 1) == 1,
             'Requires one registry-backed replica')
     if p.get('include'):
-        in_list = False
-        matches = 0
-        for line in files[0].read_text().splitlines():
-            if not line.strip() or line.lstrip().startswith('#'):
-                continue
-            if not line[0].isspace():
-                in_list = line.strip() == 'include:'
-            elif in_list and line.split() in (['-', 'compose/' + include.name],
-                                              ['-', './compose/' + include.name]):
-                matches += 1
-        require(matches == 1, 'Expected a direct Compose include')
+        require(included(files[0].read_text(), include.name) == 1, 'Expected a direct Compose include')
     changed, replacement = updated_source([include] if p.get('include') else files, p['from'], p['to'])
     entry['image'] = p['to']
     mounts = sorted((m for m in old['Mounts'] if m['RW']), key=lambda m: m['Destination'])
