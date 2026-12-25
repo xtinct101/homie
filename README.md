@@ -68,7 +68,7 @@ Check the commands and results in the conversation. New installs start chats in 
 | **Homie** | Checks public GitHub releases every six hours. | Review the release and choose **Update to…** in Settings. Installation always requires confirmation. [One-time setup for older installs](docs/homie-updates.md). |
 | **Docker services** | Scans running images every six hours by default. | Deployment starts in manual mode. You can [enroll individual services](docs/monitoring.md#automatic-maintenance) in scheduled maintenance. |
 
-For a manual update without a Docker health check, Homie verifies the image and watches for crashes or restarts for 30 seconds. Test the application afterward. A failing health check still blocks deployment.
+For a manual update without a Docker health check, Homie verifies the image, watches for crashes or restarts for 30 seconds and checks that the web page still responds, if there is one. Test the application afterward. A failing health check still blocks deployment.
 
 ## Next steps
 

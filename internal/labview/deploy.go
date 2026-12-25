@@ -34,6 +34,18 @@ type Deployment struct {
 	Include     string        `json:"include,omitempty"`
 	Mounts      []UpdateMount `json:"mounts,omitempty"`
 	RuntimeOnly bool          `json:"runtime_only,omitempty"`
+	Automatic   bool          `json:"automatic,omitempty"`
+}
+
+// Data lists the folders that are archived before the update, leaving out
+// media libraries that stay as they are.
+func (d *Deployment) Data() (own []UpdateMount) {
+	for _, m := range d.Mounts {
+		if !m.External {
+			own = append(own, m)
+		}
+	}
+	return own
 }
 
 var serviceName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
@@ -155,6 +167,7 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	// Bind the verification level to the reviewed container and confirmation.
 	// A failing or starting health check never qualifies for this path.
 	d.RuntimeOnly = noCheck
+	d.Automatic = a.Automatic
 	id := strconv.Itoa(c.GuestID)
 	sources := project.Files
 	if d.From != d.To && len(project.Files) == 1 {
@@ -193,7 +206,7 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	if err != nil {
 		return nil, errors.New("cannot verify data mounts")
 	}
-	d.Mounts, err = reviewMounts(raw, project.Dir, c.Service)
+	d.Mounts, err = reviewMounts(raw, project.Dir)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +214,7 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	p.Summary = fmt.Sprintf("%s on %s · %s → %s", c.Stack, c.Guest, d.From, d.To)
 	p.Update = &d
 	for _, m := range d.Mounts {
-		if !m.Supported {
+		if !m.Supported && !m.External {
 			p.Blocked = append(p.Blocked, "Homie cannot safely archive "+m.Destination+". Check whether this path is shared and how to back it up before updating manually.")
 		}
 	}
@@ -210,14 +223,17 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	}
 	p.Title = "Update " + c.Service
 	if d.RuntimeOnly {
-		p.Summary += ". Recreates only this service. You’ll need to verify the application afterward."
+		p.Summary += ". Recreates only this service, then checks that it stays up and that its web page still responds, if it has one."
 	} else {
 		p.Summary += ". Recreates only this service and checks Docker health."
 	}
-	if len(d.Mounts) > 0 {
-		p.Summary += " Homie will stop the service, archive its writable data and verify the backup. Recovery after a failed upgrade is manual."
+	if len(d.Data()) > 0 {
+		p.Summary += " Homie stops the service and backs up its data first. If the checks fail, it restores the old version together with that data."
 	} else {
-		p.Summary += " No writable mounts. Homie will attempt image rollback if verification fails."
+		p.Summary += " If the checks fail, Homie restores the old version."
+	}
+	if len(d.Data()) < len(d.Mounts) {
+		p.Summary += " Media folders are not backed up or changed by Homie."
 	}
 	b, _ := json.Marshal(d)
 	p.Scope += "/" + a.Candidate + "/" + Digest(string(b))
@@ -233,9 +249,13 @@ type UpdateMount struct {
 	Destination string `json:"destination"`
 	SourceHash  string `json:"source_hash"`
 	Supported   bool   `json:"supported"`
+	External    bool   `json:"external,omitempty"` // a media library, left as it is
 }
 
-func reviewMounts(raw, dir, service string) ([]UpdateMount, error) {
+// Folder names that hold a media library instead of an app's own state.
+var mediaFolder = regexp.MustCompile("(?i)^(media|movies?|films?|tv|tv[-_ ]?shows|shows|series|anime|music|books|ebooks|audiobooks|podcasts|comics|manga|downloads?|torrents?|usenet|nzb|(in)?complete)$")
+
+func reviewMounts(raw, dir string) ([]UpdateMount, error) {
 	var entries []struct {
 		Type, Source, Destination, Driver string
 		RW                                *bool
@@ -243,6 +263,10 @@ func reviewMounts(raw, dir, service string) ([]UpdateMount, error) {
 	invalid := errors.New("cannot verify data mounts")
 	if json.Unmarshal([]byte(raw), &entries) != nil || entries == nil {
 		return nil, invalid
+	}
+	hasConfig := false
+	for _, m := range entries {
+		hasConfig = hasConfig || m.Destination == "/config"
 	}
 	var mounts []UpdateMount
 	for _, m := range entries {
@@ -256,17 +280,19 @@ func reviewMounts(raw, dir, service string) ([]UpdateMount, error) {
 			return nil, invalid
 		}
 		ok := m.Type == "volume" && m.Driver == "local"
+		clean := path.IsAbs(m.Source) && path.Clean(m.Source) == m.Source && m.Source != "/"
+		external := false
 		if m.Type == "bind" {
-			ok = m.Destination == "/config"
-			for _, folder := range []string{"appdata", "config"} {
-				dedicated := path.Join(dir, folder, service)
-				if m.Source == dedicated || strings.HasPrefix(m.Source, dedicated+"/") {
-					ok = true
-				}
-			}
+			inside := dir != "" && strings.HasPrefix(m.Source, dir+"/")
+			ok = m.Destination == "/config" || inside
+			// Apps that keep their settings in /config use /data for the
+			// library. On its own, /data is more likely the app's state.
+			external = clean && m.Destination != "/config" && !strings.HasPrefix(dir+"/", m.Source+"/") &&
+				(mediaFolder.MatchString(path.Base(m.Destination)) ||
+					!inside && (mediaFolder.MatchString(path.Base(m.Source)) || hasConfig && m.Destination == "/data"))
+			external = external || m.Source == "/etc/localtime" || m.Source == "/etc/timezone"
 		}
-		ok = ok && path.IsAbs(m.Source) && path.Clean(m.Source) == m.Source && m.Source != "/"
-		mounts = append(mounts, UpdateMount{m.Type, m.Destination, Digest(m.Source), ok})
+		mounts = append(mounts, UpdateMount{m.Type, m.Destination, Digest(m.Source), ok && clean && !external, external})
 	}
 	sort.Slice(mounts, func(i, j int) bool { return mounts[i].Destination < mounts[j].Destination })
 	return mounts, nil

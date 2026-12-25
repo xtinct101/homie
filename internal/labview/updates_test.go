@@ -29,7 +29,7 @@ func TestUpdateWorkflow(t *testing.T) {
 	// an incomplete batch (including an unrelated first row).
 	script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
- *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s catalog:1.1';;
+ *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s catalog:1.1 media_default []';;
  *"docker image inspect"*) test "$9" = '%s' || exit 1
  echo 'other []'
  echo '%s ["catalog@%s"]'
@@ -96,9 +96,9 @@ esac
 	if _, err = v.Recheck(ctx, a, review); err == nil {
 		t.Fatal("included source changed")
 	}
-	os.WriteFile(mounts, []byte(`[{"Type":"bind","Source":"/mnt/library","Destination":"/media","RW":true}]`), 0600)
+	os.WriteFile(mounts, []byte(`[{"Type":"bind","Source":"/mnt/db","Destination":"/var/lib/db","RW":true}]`), 0600)
 	blocked, err := v.Preview(ctx, a)
-	if err != nil || len(blocked.Blocked) != 1 || !strings.Contains(blocked.Blocked[0], "/media") || len(blocked.args) != 0 {
+	if err != nil || len(blocked.Blocked) != 1 || !strings.Contains(blocked.Blocked[0], "/var/lib/db") || len(blocked.args) != 0 {
 		t.Fatal(blocked, err)
 	}
 	if _, _, err = v.Run(ctx, blocked, nil); err == nil {
@@ -247,6 +247,86 @@ func TestPinnedByDigest(t *testing.T) {
 	}
 }
 
+func TestReviewMounts(t *testing.T) {
+	const own, media, blocked = "own", "media", "blocked"
+	for _, c := range []struct{ source, dest, want string }{
+		{"/srv/stack/appdata/app", "/app/data", own},
+		{"/srv/stack/app", "/app/data", own},
+		{"/opt/radarr", "/config", own},
+		{"/mnt/media", "/config", own},
+		{"/mnt/tank/Movies", "/data2", media},
+		{"/mnt/tank/x", "/movies", media},
+		{"/srv/stack/downloads", "/downloads", media},
+		{"/srv/stack/media", "/var/lib/app", own}, // only the name in the app counts here
+		{"/srv/other/pgdata", "/var/lib/postgresql/data", blocked},
+		{"/srv/other/vault", "/data", blocked},
+		{"/srv", "/media", blocked}, // holds the project itself
+		{"/srv/stack", "/media", blocked},
+		{"/var/run/docker.sock", "/var/run/docker.sock", blocked},
+		{"/etc/localtime", "/etc/localtime", media},
+		{"/srv/stack/../other", "/app/data", blocked},
+	} {
+		got, err := reviewMounts(fmt.Sprintf(`[{"Type":"bind","RW":true,"Source":%q,"Destination":%q}]`, c.source, c.dest), "/srv/stack")
+		if err != nil || len(got) != 1 {
+			t.Fatal(c, got, err)
+		}
+		is := blocked
+		if got[0].Supported {
+			is = own
+		} else if got[0].External {
+			is = media
+		}
+		if is != c.want || got[0].Supported && got[0].External {
+			t.Errorf("%s at %s: %s, want %s", c.source, c.dest, is, c.want)
+		}
+	}
+	got, err := reviewMounts(`[{"Type":"bind","RW":true,"Source":"/opt/app","Destination":"/config"},{"Type":"bind","RW":true,"Source":"/mnt/tank/data","Destination":"/data"}]`, "/srv/stack")
+	if err != nil || !got[0].Supported || !got[1].External {
+		t.Fatal("library next to /config", got, err)
+	}
+}
+
+// Every reason to hold a service is decided in the scan, so Settings can show it.
+func TestScanClassifiesServices(t *testing.T) {
+	id := "sha256:" + Digest("id")
+	for _, c := range []struct{ image, status, network, mounts, manual, ai string }{
+		{"catalog:1.1", "(healthy)", "x", "[]", "", ""},
+		{"catalog:1.1", "", "x", "[]", "", "No Docker health check"},
+		{"catalog:1.1", "", "x", `[{"Type":"bind","RW":true,"Source":"/srv/media/catalog","Destination":"/config"}]`, "", "No Docker health check · Writable data"},
+		{"catalog:1.1", "(healthy)", "x", `[{"Type":"bind","RW":true,"Source":"/var/db","Destination":"/db"}]`, "No safe backup for /db", "Writable data"},
+		{"catalog:1.1", "(unhealthy)", "x", "[]", "Passing health check required", ""},
+		{"catalog:1.1", "(healthy)", "x", "null", "Data mounts unknown", ""},
+		{"catalog:1.1", "(healthy)", "container:aa123", "[]", "Other containers use its network", ""},
+		{"catalog:latest", "(healthy)", "x", "[]", "Tracking tag", ""},
+		{"catalog:latest@" + id, "(healthy)", "x", "[]", "Tracking tag", "Pinned by digest"},
+		{"catalog@" + id, "(healthy)", "x", "[]", "", "Pinned by digest"},
+	} {
+		dir := t.TempDir()
+		t.Setenv("HOME", dir)
+		fixture, _ := filepath.Abs("../web/testdata/lab")
+		bin := filepath.Join(dir, "lab")
+		script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+ *"docker ps "*) "%s" "$@" | sed 's/(healthy)/%s/';;
+ *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s %s %s %s';;
+ *"docker image inspect"*) ;;
+ *) exec "%s" "$@";;
+esac
+`, fixture, c.status, id, c.image, c.network, c.mounts, fixture)
+		if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		v := New(bin, "", nil)
+		v.reg = testRegistry{}
+		if err := v.CheckUpdates(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if x := v.Report().Checks[0]; x.Manual != c.manual || x.AIOnly != c.ai || x.Workload == "" {
+			t.Errorf("%+v: manual %q, ai %q", c, x.Manual, x.AIOnly)
+		}
+	}
+}
+
 func TestPinnedPlanStaysPinned(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
@@ -256,7 +336,7 @@ func TestPinnedPlanStaysPinned(t *testing.T) {
 	for from, version := range map[string]string{"catalog@" + sha("1.1"): "1.1", "catalog:1.1@" + sha("1.1"): ""} {
 		script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
- *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s %s';;
+ *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s %s media_default []';;
  *"docker image inspect"*) echo '%s [] {"Labels":{"org.opencontainers.image.version":"24.04"}}';;
  *"sha256sum"*) echo hash;;
  *"{{json .Mounts}}"*) echo '[]';;
@@ -275,7 +355,7 @@ esac
 			t.Fatal(err)
 		}
 		x := v.Report().Checks[0]
-		if len(x.Candidates) != 2 || x.Version != version || x.Manual != "Pinned by digest" || x.Workload != "" {
+		if len(x.Candidates) != 2 || x.Version != version || x.Manual != "" || x.AIOnly != "Pinned by digest" || x.Workload == "" {
 			t.Fatalf("%+v", x)
 		}
 		p, err := v.Preview(ctx, Action{What: "container", Do: "update", Guest: 110, Name: "catalog", Candidate: x.Candidates[0].Key})

@@ -24,12 +24,20 @@ func eligible(a store.Automation, x labview.ImageCheck, c labview.Candidate, now
 		return "Paused after an unsuccessful deployment"
 	case x.Manual != "":
 		return x.Manual
+	case x.AIOnly != "" && mode != "ai":
+		return "Needs AI managed · " + x.AIOnly
 	case x.Excluded != "" || x.Problem != "" || !c.Active():
 		return "Excluded, deferred or incomplete"
 	case c.FirstSeen <= 0 || now.Sub(time.UnixMilli(c.FirstSeen)) < time.Duration(a.Policy.MinHours)*time.Hour:
 		return "Waiting for minimum observation time"
 	}
 	ref, err := registry.Parse(x.Image)
+	if pin, _, pinErr := registry.ParsePinned(x.Image); pinErr == nil {
+		ref, err = pin, nil
+		if ref.Tag == "" {
+			ref.Tag = x.Version
+		}
+	}
 	if err != nil || !registry.Versioned(ref.Tag) {
 		return "Unclear version"
 	}
@@ -191,20 +199,23 @@ func (s *Server) maintain(ctx context.Context) error {
 		}
 		c := *selected
 		e := store.MaintenanceEvent{At: time.Now().UnixMilli(), Service: x.Workload, Mode: mode, Key: c.Key, Tag: c.Tag, Result: "Held"}
-		action := labview.Action{What: "container", Guest: x.Host, Name: x.Name, Do: "update", Candidate: c.Key}
+		action := labview.Action{What: "container", Guest: x.Host, Name: x.Name, Do: "update", Candidate: c.Key, Automatic: true}
 		plan, err := s.Lab.Plan(ctx, action)
 		if err != nil {
 			e.Detail = err.Error()
 			events = append(events, e)
 			continue
 		}
-		if plan.Update != nil && plan.Update.RuntimeOnly {
-			e.Detail = "Automatic updates require a passing Docker health check"
+		if mode != "ai" && plan.Update != nil && (plan.Update.RuntimeOnly || len(plan.Update.Mounts) > 0) {
+			e.Detail = "Rules based needs a passing Docker health check and no writable data"
 			events = append(events, e)
 			continue
 		}
-		if len(plan.Blocked) > 0 || plan.Update == nil || plan.Protected != "" || plan.Update.Container != x.ID || plan.Update.Target != c.Digest || len(plan.Update.Mounts) > 0 {
-			e.Detail = "Stateful or changed target requires manual review"
+		if len(plan.Blocked) > 0 || plan.Update == nil || plan.Protected != "" || plan.Update.Container != x.ID || plan.Update.Target != c.Digest {
+			e.Detail = "Protected or changed target requires manual review"
+			if plan.Update != nil && len(plan.Blocked) > 0 {
+				e.Detail = plan.Blocked[0]
+			}
 			events = append(events, e)
 			continue
 		}
@@ -230,26 +241,31 @@ func (s *Server) maintain(ctx context.Context) error {
 			e.Detail += " · " + state.Votes[c.Key].Reason
 		}
 		e.Result = "Verified"
-		if exit != 0 {
+		notStarted := exit != 0 && strings.HasPrefix(note, "Not started")
+		if notStarted {
+			e.Result = "Held"
+		} else if exit != 0 {
 			e.Result = "Failed"
 			if strings.HasPrefix(note, "Rolled back") {
 				e.Result = "Rolled back"
 			}
 		}
 		err = s.Store.ChangeAutomation(func(a *store.Automation) error {
-			if exit == 0 {
+			if exit == 0 || notStarted {
 				delete(a.Paused, x.Workload)
 			} else {
 				a.Paused[x.Workload] = e.Result + " · " + c.Tag
 			}
-			addHistory(a, e)
+			if !notStarted { // held results are recorded with the batch
+				addHistory(a, e)
+			}
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 		events = append(events, e)
-		if exit != 0 {
+		if exit != 0 && !notStarted {
 			break
 		}
 	}
