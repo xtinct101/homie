@@ -51,6 +51,24 @@ func Kind(dest string) (string, error) {
 	return "ntfy", nil
 }
 
+// StatusError is a refusal from the notification service.
+type StatusError struct {
+	Kind string
+	Code int
+	Text string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s answered HTTP %d: %s", e.Kind, e.Code, e.Text)
+}
+
+// Permanent says whether sending the same message again can't help, such as
+// after a wrong token or a deleted webhook.
+func Permanent(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.Code < 500 && se.Code != http.StatusTooManyRequests && se.Code != http.StatusRequestTimeout
+}
+
 // Send delivers m to dest.
 func Send(ctx context.Context, dest string, m Message) error {
 	kind, err := Kind(dest)
@@ -101,12 +119,17 @@ func Send(ctx context.Context, dest string, m Message) error {
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
+		// The address holds the bot token or webhook key: leave it out.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return fmt.Errorf("%s: %w", kind, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 300))
-		return fmt.Errorf("%s answered HTTP %d: %s", kind, res.StatusCode, strings.TrimSpace(string(b)))
+		return &StatusError{kind, res.StatusCode, strings.TrimSpace(string(b))}
 	}
 	return nil
 }

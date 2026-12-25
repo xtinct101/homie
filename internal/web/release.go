@@ -27,7 +27,7 @@ func (s *Server) releaseLoop(ctx context.Context) {
 			last := s.Releases.Status().Checked
 			age := time.Since(time.UnixMilli(last))
 			if s.Store.Config().PasswordHash != "" && (age < 0 || age >= 6*time.Hour) {
-				if _, err := s.checkRelease(ctx, nil); err != nil && ctx.Err() == nil {
+				if _, err := s.checkRelease(ctx); err != nil && ctx.Err() == nil {
 					log.Printf("Homie release check: %v", err)
 				}
 			}
@@ -36,7 +36,7 @@ func (s *Server) releaseLoop(ctx context.Context) {
 	}
 }
 
-func (s *Server) checkRelease(ctx context.Context, token *string) (release.Status, error) {
+func (s *Server) checkRelease(ctx context.Context) (release.Status, error) {
 	var send func(release.Status) error
 	if dest := s.Store.Config().Notify; dest != "" {
 		send = func(st release.Status) error {
@@ -51,7 +51,7 @@ func (s *Server) checkRelease(ctx context.Context, token *string) (release.Statu
 			return notify.Send(ctx, dest, notify.Message{Title: "Homie " + st.Latest + " available", Body: body, Link: link, Priority: 2})
 		}
 	}
-	return s.Releases.Check(ctx, token, send)
+	return s.Releases.Check(ctx, send)
 }
 
 func (s *Server) homieRelease(w http.ResponseWriter, r *http.Request) {
@@ -64,13 +64,7 @@ func (s *Server) homieRelease(w http.ResponseWriter, r *http.Request) {
 		s.releaseStatus(w, s.Releases.Status())
 		return
 	}
-	var in struct {
-		Token *string `json:"token"`
-	}
-	if !readJSON(w, r, &in) {
-		return
-	}
-	status, err := s.checkRelease(r.Context(), in.Token)
+	status, err := s.checkRelease(r.Context())
 	if err != nil {
 		jsonErr(w, 400, err)
 		return

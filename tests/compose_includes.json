@@ -1,0 +1,25 @@
+{
+  "listed": [
+    "include:\n  - compose/app.yml\n",
+    "include:\n  - compose/app.yml # version pinned here\n",
+    "include:   # one file per app\n  - ./compose/app.yml\t# tunnel\n",
+    "include:\n- compose/app.yml\n",
+    "include:\n  - 'compose/app.yml'\n  - \"compose/other.yml\"\n",
+    "include:\n  - \"./compose/app.yml\" # quoted\n",
+    "include:\n  - path: compose/app.yml # long form\n    env_file: app.env\n",
+    "include:\r\n  - compose/app.yml # tunnel\r\n",
+    "name: x\n\ninclude:\n  # - compose/app.yml\n\n  - compose/app.yml\nservices: {}\n"
+  ],
+  "not_listed": [
+    "include:\n  - compose/other.yml # not compose/app.yml\n",
+    "include:\n  # - compose/app.yml\n",
+    "include:\n  - compose/app.yml.bak\n",
+    "include:\n  - compose/app.yml#x\n",
+    "include:\n  - other/compose/app.yml\n",
+    "include:\n  - compose/my-app.yml\n"
+  ],
+  "elsewhere": [
+    "x-notes:\n  - compose/app.yml\n",
+    "include:\n  - compose/other.yml\nx-notes:\n  - compose/app.yml # not included\n"
+  ]
+}

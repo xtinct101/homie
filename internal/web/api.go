@@ -147,6 +147,7 @@ func (s *Server) testNotify(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadGateway, err)
 		return
 	}
+	s.notifyResult(nil)
 	writeJSON(w, map[string]bool{"ok": true})
 }
 

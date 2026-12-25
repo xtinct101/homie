@@ -58,6 +58,10 @@ type Server struct {
 
 	failMu sync.Mutex
 	fails  map[string][]time.Time
+
+	notifyMu    sync.Mutex
+	notifyErr   string // why phone alerts don't arrive, or ""
+	notifySince time.Time
 }
 
 func (s *Server) Handler() http.Handler {
@@ -193,7 +197,16 @@ func (s *Server) valid(r *http.Request) bool {
 	if !ok || err != nil || time.Now().Unix() > exp {
 		return false
 	}
-	return hmac.Equal([]byte(c.Value), []byte(s.sign(exp)))
+	if !hmac.Equal([]byte(c.Value), []byte(s.sign(exp))) {
+		return false
+	}
+	_, out := s.Store.Config().SignedOut[cookieSum(c.Value)]
+	return !out
+}
+
+func cookieSum(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(sum[:])
 }
 
 func (s *Server) setSession(w http.ResponseWriter, r *http.Request) {
@@ -239,6 +252,9 @@ func (s *Server) throttled(r *http.Request) bool {
 func (s *Server) failed(r *http.Request) {
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	s.failMu.Lock()
+	if s.fails == nil {
+		s.fails = map[string][]time.Time{}
+	}
 	s.fails[ip] = append(s.fails[ip], time.Now())
 	s.failMu.Unlock()
 	time.Sleep(time.Second)
@@ -274,6 +290,25 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if s.valid(r) {
+		// Forgetting the cookie isn't enough: a copy of it must stop working.
+		c, _ := r.Cookie(cookieName)
+		expS, _, _ := strings.Cut(c.Value, ".")
+		exp, _ := strconv.ParseInt(expS, 10, 64)
+		if err := s.Store.UpdateConfig(func(cfg *store.Config) {
+			now := time.Now().Unix()
+			out := map[string]int64{cookieSum(c.Value): exp}
+			for k, v := range cfg.SignedOut {
+				if v > now {
+					out[k] = v
+				}
+			}
+			cfg.SignedOut = out
+		}); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1})
 	writeJSON(w, map[string]bool{"ok": true})
 }
@@ -315,6 +350,10 @@ func (s *Server) setupPassword(w http.ResponseWriter, r *http.Request) {
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Old, New string }
 	if !readJSON(w, r, &in) {
+		return
+	}
+	if s.throttled(r) {
+		jsonErr(w, http.StatusTooManyRequests, errors.New("too many tries; wait 15 minutes"))
 		return
 	}
 	if !CheckPassword(s.Store.Config().PasswordHash, in.Old) {
@@ -364,9 +403,45 @@ func (s *Server) Notify(title, body, link string, priority int) {
 	if link != "" && s.BaseURL != "" {
 		link = strings.TrimRight(s.BaseURL, "/") + link
 	}
-	go func() {
-		if err := notify.Send(context.Background(), dest, notify.Message{Title: title, Body: body, Link: link, Priority: priority}); err != nil {
+	go s.deliver(dest, notify.Message{Title: title, Body: body, Link: link, Priority: priority})
+}
+
+// notifyWaits are the pauses between tries to deliver a phone alert.
+var notifyWaits = []time.Duration{15 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute}
+
+// deliver sends one alert, trying again when the service or the connection
+// is down. The Alerts page says so when alerts keep failing.
+func (s *Server) deliver(dest string, m notify.Message) {
+	for try := 0; ; try++ {
+		err := notify.Send(context.Background(), dest, m)
+		if err != nil {
 			log.Printf("notify: %v", err)
 		}
-	}()
+		if s.Store.Config().Notify != dest {
+			return // alerts go somewhere else now
+		}
+		if err == nil {
+			s.notifyResult(nil)
+			return
+		}
+		if notify.Permanent(err) || try >= len(notifyWaits) {
+			s.notifyResult(err)
+			return
+		}
+		time.Sleep(notifyWaits[try])
+	}
+}
+
+// notifyResult records whether phone alerts arrive.
+func (s *Server) notifyResult(err error) {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	if err == nil {
+		s.notifyErr = ""
+		return
+	}
+	if s.notifyErr == "" {
+		s.notifySince = time.Now()
+	}
+	s.notifyErr = err.Error()
 }

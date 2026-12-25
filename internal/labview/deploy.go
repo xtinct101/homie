@@ -50,6 +50,31 @@ func (d *Deployment) Data() (own []UpdateMount) {
 
 var serviceName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 
+// includePattern matches an entry of a Compose include list that names the
+// service's own file, plain or as "path:", with or without quotes and a
+// comment after it. deploy.py accepts the same forms.
+func includePattern(service string) string {
+	return `^[[:space:]]*-[[:space:]]+(path:[[:space:]]+)?["']?([.]/)?compose/` + regexp.QuoteMeta(service) + `[.]ya?ml["']?([[:space:]]+#.*|[[:space:]]*)$`
+}
+
+// includedFile returns the one file named by the matching include lines,
+// relative to the project, or "".
+func includedFile(lines, service string) string {
+	file := regexp.MustCompile("compose/" + regexp.QuoteMeta(service) + "[.]ya?ml")
+	entry := regexp.MustCompile(includePattern(service))
+	found := ""
+	for _, line := range strings.Split(lines, "\n") {
+		if !entry.MatchString(line) {
+			continue
+		}
+		if found != "" {
+			return "" // listed twice
+		}
+		found = file.FindString(line)
+	}
+	return found
+}
+
 func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a Action) (*Plan, error) {
 	if c.State != "running" || !serviceName.MatchString(c.Service) {
 		return nil, errors.New("requires a running Compose service")
@@ -148,16 +173,28 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 	if d.From != d.To && len(project.Files) == 1 {
 		// Only discover a literal service include in this project's compose/ directory.
 		// Execution validates its membership again before modifying the file.
-		pattern := "^[[:space:]]*-[[:space:]]+([.]/)?compose/" + regexp.QuoteMeta(c.Service) + "[.]ya?ml[[:space:]]*$"
-		if line, err := v.Out(ctx, "ro", id, "--", "grep", "-E", pattern, project.Files[0]); err == nil {
-			fields := strings.Fields(line)
-			if len(fields) == 2 && fields[0] == "-" {
-				rel := strings.TrimPrefix(fields[1], "./")
-				if rel == "compose/"+c.Service+".yml" || rel == "compose/"+c.Service+".yaml" {
-					d.Include = path.Join(project.Dir, rel)
-					sources = append([]string{project.Files[0]}, d.Include)
-				}
+		if lines, err := v.Out(ctx, "ro", id, "--", "grep", "-E", includePattern(c.Service), project.Files[0]); err == nil {
+			if rel := includedFile(lines, c.Service); rel != "" {
+				d.Include = path.Join(project.Dir, rel)
+				sources = append([]string{project.Files[0]}, d.Include)
 			}
+		}
+	}
+	if d.From != d.To {
+		// The guest edits exactly one literal image line. Say so now if there
+		// isn't one, instead of failing after the confirmation.
+		where := sources
+		if d.Include != "" {
+			where = []string{d.Include}
+		}
+		pattern := "^[[:space:]]*image:[[:space:]]*[\"']?" + regexp.QuoteMeta(d.From) + "[\"']?[[:space:]]*(#.*)?$"
+		lines, _ := v.Out(ctx, append([]string{"ro", id, "--", "grep", "-hE", "--", pattern}, where...)...)
+		if n := len(strings.FieldsFunc(lines, func(r rune) bool { return r == '\n' })); n != 1 {
+			found := "couldn't find the line that sets"
+			if n > 1 {
+				found = "found more than one line that sets"
+			}
+			p.Blocked = append(p.Blocked, "Homie "+found+" image: "+d.From+" in "+strings.Join(where, ", ")+". Change the version in the Compose file that sets it, then deploy the stack.")
 		}
 	}
 	hashes, err := v.Out(ctx, append([]string{"ro", id, "--", "sha256sum", "--"}, sources...)...)

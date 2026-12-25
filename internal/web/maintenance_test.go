@@ -172,6 +172,7 @@ case "$*" in
  *"docker inspect --format {{.Id}} {{.Image}}"*) printf 'aa123 %s %s:1.2.0%%s media_default %%s\n' "$(cat "$HOME/pin" 2>/dev/null)" "$(cat "$HOME/data" 2>/dev/null || echo '[]')";;
  *"docker image inspect"*) echo '%s ["%s@%s"]';;
  "ro "*sha256sum*) echo "hash file";;
+ "ro "*"grep -hE "*) echo 'image: catalog:1.2.0';;
  *"{{json .Mounts}}"*) if [ -e "$HOME/mount" ];then echo '[{"Type":"bind","RW":true,"Source":"/mnt/shared","Destination":"/data"}]';else echo '[]';fi;;
  "sh "*) echo write >> "$HOME/writes"
  if [ -e "$HOME/refused" ];then printf 'Reason: Insufficient backup space\nNothing was changed.\n';exit 1;fi

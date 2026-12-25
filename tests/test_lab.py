@@ -86,6 +86,158 @@ class ReadOnly(unittest.TestCase):
             self.assertIsNotNone(ro(cmd), cmd)
 
 
+class SharedCases(unittest.TestCase):
+    """The app's policy runs the same cases, so the two keep the same rules."""
+
+    with open(os.path.join(HERE, "policy_cases.json")) as f:
+        cases = json.load(f)
+
+    def test_read(self):
+        for cmd in self.cases["read"]:
+            self.assertIsNone(ro(cmd), cmd)
+
+    def test_write(self):
+        for cmd in self.cases["write"]:
+            self.assertIsNotNone(ro(cmd), cmd)
+
+    def test_blocked(self):
+        for cmd in self.cases["blocked"]:
+            self.assertIsNotNone(lab.blocked_reason(shlex.join(shlex.split(cmd))), cmd)
+            self.assertIsNotNone(lab.blocked_reason("cd /srv && " + cmd), cmd)
+            self.assertIsNotNone(ro(cmd), cmd)
+        for cmd in self.cases["allowed_change"] + self.cases["delete"]:
+            self.assertIsNone(lab.blocked_reason(cmd), cmd)
+            self.assertIsNotNone(ro(cmd), cmd)
+
+    def test_only_lab_has_these(self):
+        for cmd in ["systemctl -s status kill x", "zpool iostat -c x", "zpool events -c", "sensors -s", "nft 'list ruleset; flush ruleset'",
+                    "nft list ruleset ';' flush ruleset", "iptables --app INPUT", "iptables-save -f /tmp/x", "smartctl --sma=on /dev/sda",
+                    "apt -o Dpkg::Pre-Invoke::=x list", "resolvectl dns eth0 192.0.2.1", "docker inspect -f '{{json .Config}}' x",
+                    "docker compose config --environment"]:
+            self.assertIsNotNone(ro(cmd), cmd)
+        for cmd in ["systemctl -n 5 status docker", "systemctl --no-pager --type service list-units", "nft list ruleset", "nft -a list ruleset",
+                    "iptables -t nat -L -n -v --line-numbers", "smartctl -a /dev/sda", "resolvectl dns", "zpool status -v", "timedatectl show"]:
+            self.assertIsNone(ro(cmd), cmd)
+
+
+class HidePasswords(unittest.TestCase):
+    def test_inspect(self):
+        text = json.dumps([{"Id": "x", "Args": ["--password", "s3cret", "--port", "80"], "State": {"Status": "running"},
+                            "Config": {"Env": ["TZ=UTC", "DB_URL=postgres://a:s3cret@db/x", "PASS=s3cret"], "Cmd": ["run", "--token=s3cret"],
+                                       "Labels": {"app.auth": "s3cret", "com.docker.compose.project": "media"}}}])
+        out = lab.hide_inspect(text)
+        self.assertNotIn("s3cret", out)
+        data = json.loads(out)[0]
+        self.assertEqual(data["Config"]["Env"][0], "TZ=UTC")
+        self.assertEqual(data["State"]["Status"], "running")
+        self.assertEqual(data["Config"]["Labels"]["com.docker.compose.project"], "media")
+        self.assertNotIn("s3cret", lab.hide_inspect("s3cret not json"))
+
+    def test_compose(self):
+        text = """name: media
+services:
+  web:
+    build:
+      args:
+        KEY: s3cret
+    command:
+      - --api-key=s3cret
+      - --port=80
+    environment:
+      DB_PASSWORD: s3cret
+      EMPTY: null
+      LONG: |-
+        s3cret line
+        s3cret again
+      TZ: UTC
+    image: web:1
+    volumes:
+      - type: bind
+        source: /srv/web
+  old:
+    environment:
+    - TOKEN=s3cret
+    image: old:1
+configs:
+  a:
+    content: |
+      s3cret
+    name: a
+"""
+        out = lab.hide_config(text)
+        self.assertNotIn("s3cret", out)
+        for keep in ("TZ: UTC", "image: web:1", "source: /srv/web", "image: old:1", "name: a", "--port=80", "DB_PASSWORD:", "- TOKEN="):
+            self.assertIn(keep, out)
+        out = lab.hide_config(json.dumps({"services": {"web": {"environment": {"A": "s3cret", "TZ": "UTC"}, "image": "web:1"}}}))
+        self.assertNotIn("s3cret", out)
+        self.assertIn("web:1", out)
+
+    def test_filter_choice(self):
+        self.assertIs(lab.read_filter(["docker", "inspect", "x"]), lab.hide_inspect)
+        self.assertIs(lab.read_filter(["docker", "container", "inspect", "x"]), lab.hide_inspect)
+        self.assertIs(lab.read_filter(shlex.split("docker compose -p x config")), lab.hide_config)
+        for cmd in ("docker ps", "docker inspect -f '{{.Id}}' x", "docker compose -p x config --services", "ls"):
+            self.assertIsNone(lab.read_filter(shlex.split(cmd)), cmd)
+
+    def test_search_skips_secret_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in (".env", "app.env.local", "compose.yml", "db_password.txt"):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("needle\n")
+            for argv in (["grep", "-rl", "needle", d], ["grep", "-r", "-l", "-e", "needle", "--", d]):
+                out = lab.subprocess.run(lab.skip_secret_files(argv), capture_output=True, text=True).stdout
+                self.assertEqual(out.split(), [os.path.join(d, "compose.yml")])
+        self.assertEqual(lab.skip_secret_files(["grep", "x", "f"]), ["grep", "x", "f"])
+
+
+class ProtectedTargets(unittest.TestCase):
+    cfg = {"node_ssh": "pve", "guest_timeout": 300, "protected": ["payments", "vault"]}
+    everyone = [
+        {"vmid": 115, "type": "lxc", "name": "payments-db", "status": "running", "node": "n"},
+        {"vmid": 110, "type": "lxc", "name": "media", "status": "running", "node": "n"},
+        {"vmid": 111, "type": "lxc", "name": "apps", "status": "running", "node": "n"},
+    ]
+    vault = "abcdef123456" + "0" * 52
+
+    def hit(self, target, text, docker=None):
+        g = {"type": "node", "vmid": None, "name": "node"} if target == "node" else next(x for x in self.everyone if x["name"] == target)
+
+        def ssh(cfg, remote, stdin=None, capture=False):
+            if docker is not None:
+                return docker
+            rows = f"{self.vault}\tvault\tsafe\tserver\t/srv/safe\t/srv/safe/compose.yml\n" + "9" * 64 + "\tsonarr\ttv\tsonarr\t/srv/tv\t/srv/tv/compose.yml\n"
+            return lab.subprocess.CompletedProcess([], 0, (rows if " 111 " in remote else "").encode(), b"")
+
+        with mock.patch.object(lab, "guests", return_value=self.everyone), mock.patch.object(lab, "ssh", side_effect=ssh):
+            return lab.protected_target(self.cfg, g, text)
+
+    def test_by_guest_number(self):
+        for text in ("pct stop 115", "pct shutdown 115 --timeout 60", "pct set 115 -memory 512", "pvesh create /nodes/n/lxc/115/status/stop",
+                     "pct 'stop' 115", "for i in 110 115; do pct stop $i; done", "pct list | awk '{print $1}' | xargs -n1 pct stop",
+                     "pvesh create /nodes/n/stopall", "pvesh create /nodes/n/status -command reboot", "reboot", "for i in $(seq 110 120); do pct reboot $i; done"):
+            self.assertEqual(self.hit("node", text), "payments-db", text)
+        for text in ("pct stop 110", "pct start 110", "pct snapshot 115 before", "pct config 115", "pct set 110 -memory 1150", "df -h",
+                     "pvesh create /nodes/n/lxc/110/status/reboot"):
+            self.assertIsNone(self.hit("node", text), text)
+
+    def test_containers_inside(self):
+        self.assertEqual(self.hit("node", "pct reboot 111"), "vault")
+        for text in ("docker stop abcdef12", "docker restart $(docker ps -q)", "docker ps -q | xargs docker stop", "reboot", "systemctl restart docker",
+                     "cd /srv/safe && docker compose restart", "docker compose -p safe down", "docker-compose -f /srv/safe/compose.yml up -d",
+                     "docker compose -p safe restart server"):
+            self.assertEqual(self.hit("apps", text), "vault", text)
+        for text in ("docker restart sonarr", "docker stop 99999999", "cd /srv/tv && docker compose up -d", "docker compose -p tv down", "docker ps",
+                     "docker compose -p safe restart other", "systemctl restart nginx", "ls /srv/safe"):
+            self.assertIsNone(self.hit("apps", text), text)
+
+    def test_unknown_is_not_safe(self):
+        broken = lab.subprocess.CompletedProcess([], 255, b"", b"ssh: connection reset")
+        with self.assertRaisesRegex(lab.LabError, "can't check"):
+            self.hit("apps", "docker stop abc", broken)
+        none = lab.subprocess.CompletedProcess([], 127, b"", b"sh: docker: not found")
+        self.assertIsNone(self.hit("apps", "reboot", none))
+
+
 class Blocked(unittest.TestCase):
     def test_blocked(self):
         for text in [
@@ -169,6 +321,18 @@ class Main(unittest.TestCase):
         with mock.patch.object(lab, "execute", return_value=0) as ex:
             self.assertEqual(lab.main(["run", "--protected", "dev", "--", "docker", "restart", "payments-live"]), 0)
             ex.assert_called_once()
+
+    def test_protected_by_number(self):
+        with mock.patch.object(lab, "guests", return_value=[{"vmid": 115, "type": "lxc", "name": "payments-live", "status": "running", "node": "n"}]), \
+                mock.patch.object(lab, "execute", return_value=0) as ex:
+            with self.assertRaisesRegex(lab.LabError, "'payments-live' is protected"):
+                lab.main(["run", "node", "--", "pct", "stop", "115"])
+            self.assertEqual(lab.main(["run", "--protected", "node", "--", "pct", "stop", "115"]), 0)
+            self.assertEqual(lab.main(["run", "node", "--", "pct", "snapshot", "115", "x"]), 0)
+            self.assertEqual(ex.call_count, 2)
+            for flag in ([], ["--protected"]):
+                with self.assertRaisesRegex(lab.LabError, "name the guest"):
+                    lab.main(["run", *flag, "node", "--", "pct", "exec", "115", "--", "reboot"])
 
     def test_ro_runs_by_name(self):
         with mock.patch.object(lab, "execute", return_value=0) as ex:

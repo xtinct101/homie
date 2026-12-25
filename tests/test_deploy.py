@@ -377,6 +377,31 @@ class Deployment(unittest.TestCase):
         self.assertEqual(next(self.backups.glob('*/compose-1.yml')).read_text(), self.original)
         self.assertTrue(any('--compare' in cmd and folder in map(Path, cmd) for cmd in self.events))
 
+    def test_include_forms(self):
+        cases = json.loads((Path(__file__).parent / 'compose_includes.json').read_text())
+        for text in cases['listed']:
+            self.assertEqual(deploy.included(text, 'app.yml'), 1, text)
+        for text in cases['not_listed'] + cases['elsewhere']:
+            self.assertEqual(deploy.included(text, 'app.yml'), 0, text)
+
+    def test_include_with_comment(self):
+        parent = self.file
+        self.file = parent.parent / 'compose/app.yml'
+        self.file.parent.mkdir()
+        self.file.write_text(self.original)
+        top = 'include:\n  - compose/app.yml # tunnel, pinned\n'
+        parent.write_text(top)
+        self.plan['include'] = str(self.file)
+        deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'after')
+        self.assertEqual(parent.read_text(), top)
+        self.assertEqual(self.file.read_text(), self.original.replace('1.0', '1.1'))
+
+    def test_windows_line_endings(self):
+        self.file.write_bytes(self.original.replace('\n', '\r\n').encode())
+        deploy.deploy(self.plan)
+        self.assertEqual(self.file.read_bytes(), self.original.replace('\n', '\r\n').replace('1.0', '1.1').encode())
+
     def test_unapproved_or_shared_path_does_not_stop_service(self):
         self.writable()
         self.mounts[0]['Destination'] = '/media'

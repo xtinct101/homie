@@ -11,9 +11,9 @@ prefix_rule(
 )
 
 prefix_rule(
-    pattern = ["git", ["status", "log", "diff", "show", "add", "commit"]],
-    decision = "allow",
-    justification = "Committing notes in the lab folder",
+    pattern = ["git"],
+    decision = "prompt",
+    justification = "Homie checks git, and lets the lab notes be read and committed",
 )
 
 prefix_rule(
@@ -35,7 +35,9 @@ prefix_rule(
 )
 
 prefix_rule(
-    pattern = [["cat", "head", "tail", "less", "more", "grep", "rg", "sed", "awk", "strings", "base64", "xxd", "od", "nl", "tac"]],
+    pattern = [["cat", "head", "tail", "less", "more", "grep", "rg", "sed", "awk", "strings", "base64", "xxd", "od", "nl", "tac",
+        "cut", "paste", "rev", "uniq", "sort", "expand", "fold", "fmt", "column", "comm", "diff", "cmp", "jq", "yq", "wc", "find",
+        "ls", "stat", "tr", "echo", "printf", "printenv", "env", "ps", "curl"]],
     decision = "prompt",
     justification = "Homie checks file reads so secret files ask first",
 )

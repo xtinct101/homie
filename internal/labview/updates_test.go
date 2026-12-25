@@ -36,7 +36,8 @@ case "$*" in
  exit 1;;
  *"sha256sum"*) echo "hash $(cat "$HOME/source")"; if [ -f "$HOME/include" ];then cat "$HOME/include";fi;;
  *"{{json .Mounts}}"*) if [ -f "$HOME/mounts" ];then cat "$HOME/mounts";else echo '[]';fi;;
- *"grep -E "*) if [ -f "$HOME/include" ];then echo '  - compose/catalog.yml';fi;;
+ *"grep -hE "*) cat "$HOME/image" 2>/dev/null || echo '    image: catalog:1.1';;
+ *"grep -E "*) if [ -f "$HOME/include" ];then echo '  - compose/catalog.yml # pinned here';fi;;
  *) exec "%s" "$@";;
 esac
 `, id, id, id, old, fixture)
@@ -80,6 +81,17 @@ esac
 	if err != nil || len(review.Blocked) != 0 || review.Update.Include != "/srv/media/compose/catalog.yml" || len(review.Update.Mounts) != 1 || !review.Update.Mounts[0].Supported {
 		t.Fatal(review, err)
 	}
+	// Without one literal image line the guest can't make the edit, so the
+	// review says so before anything can be confirmed.
+	image := filepath.Join(dir, "image")
+	for lines, want := range map[string]string{"": "couldn't find", "image: catalog:1.1\nimage: catalog:1.1\n": "more than one"} {
+		os.WriteFile(image, []byte(lines), 0600)
+		p, err := v.Preview(ctx, a)
+		if err != nil || len(p.Blocked) != 1 || !strings.Contains(p.Blocked[0], want) || !strings.Contains(p.Blocked[0], "/srv/media/compose/catalog.yml") || len(p.args) != 0 {
+			t.Fatal(p, err)
+		}
+	}
+	os.Remove(image)
 	os.WriteFile(include, []byte("changed include hash"), 0600)
 	if _, err = v.Recheck(ctx, a, review); err == nil {
 		t.Fatal("included source changed")

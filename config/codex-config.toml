@@ -1,7 +1,7 @@
 # Homie's Codex settings. The LXC itself is the sandbox. Homie starts each
 # conversation with approval policy "untrusted" (newer Codex refuses it in this
-# file), so every command not allowed by rules/homie.rules (lab list, lab ro,
-# lab monitor, git in the lab folder) waits for your approval.
+# file), so every command not allowed by rules/homie.rules (lab list,
+# lab monitor) goes to Homie, which runs reads and asks you about changes.
 sandbox_mode = "danger-full-access"
 
 web_search = "live"
