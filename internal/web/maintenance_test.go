@@ -169,6 +169,7 @@ case "$*" in
  *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s %s:1.2.0';;
  *"docker image inspect"*) echo '%s ["%s@%s"]';;
  "ro "*sha256sum*) echo "hash file";;
+ "ro "*"grep -hE "*) echo 'image: catalog:1.2.0';;
  *"{{json .Mounts}}"*) if [ -e "$HOME/mount" ];then echo '[{"Type":"bind","RW":true,"Source":"/mnt/shared","Destination":"/data"}]';else echo '[]';fi;;
  "sh "*) echo write >> "$HOME/writes"
  if [ -e "$HOME/rollback" ];then echo "Restored and verified previous image.";exit 1;fi
