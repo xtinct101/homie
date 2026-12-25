@@ -49,6 +49,20 @@ func Parse(image string) (Ref, error) {
 	return r, nil
 }
 
+// ParsePinned reads a reference pinned by digest, such as app@sha256:… or
+// app:1.2@sha256:…. The tag is empty when the reference names none.
+func ParsePinned(image string) (Ref, string, error) {
+	name, digest, ok := strings.Cut(image, "@")
+	if !ok || !strings.HasPrefix(digest, "sha256:") {
+		return Ref{}, "", errors.New("not a digest reference")
+	}
+	r, err := Parse(name)
+	if err == nil && strings.LastIndex(name, ":") <= strings.LastIndex(name, "/") {
+		r.Tag = ""
+	}
+	return r, digest, err
+}
+
 // Client talks to registries. Tokens are cached per repository.
 type Client struct {
 	HTTP   *http.Client
@@ -170,11 +184,15 @@ func (c *Client) Digest(ctx context.Context, r Ref) (string, error) {
 	return d, nil
 }
 
-// Tags lists a repository's tags, following up to ten pages.
+// Images rebuilt every week collect tens of thousands of tags. The largest
+// seen so far (linuxserver/radarr) has 20 pages.
+const maxTagPages = 60
+
+// Tags lists a repository's tags, following up to maxTagPages pages.
 func (c *Client) Tags(ctx context.Context, r Ref) ([]string, error) {
 	var out []string
 	path := "/tags/list?n=1000"
-	for range 10 {
+	for range maxTagPages {
 		res, err := c.do(ctx, "GET", r, path, nil)
 		if err != nil {
 			return nil, err
@@ -208,11 +226,22 @@ func nextLink(header, repo string) (string, bool) {
 	return "/tags/list?" + u.RawQuery, true
 }
 
-var version = regexp.MustCompile(`^(v?)(\d+)((?:\.\d+){0,3})(-[A-Za-z0-9._-]+)?$`)
+var version = regexp.MustCompile(`^(v|version-|release-)?(\d+)((?:\.\d+){0,3})(-[A-Za-z0-9._-]+)?$`)
+
+// LinuxServer appends its own build number: 7.0.3.10918-ls330.
+var build = regexp.MustCompile(`^(.*-ls)(\d+)$`)
 
 type ver struct {
 	prefix, suffix string
 	parts          []int
+	build          int
+}
+
+func (v ver) compare(o ver) int {
+	if c := slices.Compare(v.parts, o.parts); c != 0 {
+		return c
+	}
+	return v.build - o.build
 }
 
 func parseVer(tag string) (ver, bool) {
@@ -221,6 +250,10 @@ func parseVer(tag string) (ver, bool) {
 		return ver{}, false
 	}
 	v := ver{prefix: m[1], suffix: m[4]}
+	if b := build.FindStringSubmatch(v.suffix); b != nil {
+		v.suffix = b[1]
+		v.build, _ = strconv.Atoi(b[2])
+	}
 	for _, p := range strings.Split(m[2]+m[3], ".") {
 		n, _ := strconv.Atoi(p)
 		v.parts = append(v.parts, n)
@@ -245,13 +278,13 @@ func Newer(tag string, tags []string) (minor, major string) {
 		if !ok || v.prefix != cur.prefix || v.suffix != cur.suffix || len(v.parts) != len(cur.parts) || prerelease.MatchString(t) {
 			continue
 		}
-		if slices.Compare(v.parts, cur.parts) <= 0 {
+		if v.compare(cur) <= 0 {
 			continue
 		}
-		if v.parts[0] == cur.parts[0] && (bestMinor == nil || slices.Compare(v.parts, bestMinor.parts) > 0) {
+		if v.parts[0] == cur.parts[0] && (bestMinor == nil || v.compare(*bestMinor) > 0) {
 			bestMinor, minorTag = &v, t
 		}
-		if v.parts[0] != cur.parts[0] && (bestMajor == nil || slices.Compare(v.parts, bestMajor.parts) > 0) {
+		if v.parts[0] != cur.parts[0] && (bestMajor == nil || v.compare(*bestMajor) > 0) {
 			bestMajor, majorTag = &v, t
 		}
 	}
@@ -271,10 +304,42 @@ func Releases(tags []string, n int) []string {
 			list = append(list, tv{t, v})
 		}
 	}
-	slices.SortStableFunc(list, func(a, b tv) int { return slices.Compare(b.v.parts, a.v.parts) })
+	slices.SortStableFunc(list, func(a, b tv) int { return b.v.compare(a.v) })
 	out := []string{}
 	for _, x := range list[:min(n, len(list))] {
 		out = append(out, x.tag)
+	}
+	return out
+}
+
+// Sample returns up to n release tags, taking the newest of each version
+// shape in turn. Otherwise date tags such as 2026122105 or a long list of
+// -alpine variants would crowd out the versions people run.
+func Sample(tags []string, n int) []string {
+	var shapes [][]string
+	index := map[string]int{}
+	for _, t := range Releases(tags, len(tags)) {
+		v, _ := parseVer(t)
+		shape := fmt.Sprint(v.prefix, len(v.parts), v.suffix != "" && v.build == 0)
+		i, ok := index[shape]
+		if !ok {
+			i = len(shapes)
+			index[shape] = i
+			shapes = append(shapes, nil)
+		}
+		shapes[i] = append(shapes[i], t)
+	}
+	var out []string
+	for depth := 0; len(out) < n; depth++ {
+		before := len(out)
+		for _, s := range shapes {
+			if depth < len(s) && len(out) < n {
+				out = append(out, s[depth])
+			}
+		}
+		if len(out) == before {
+			break
+		}
 	}
 	return out
 }

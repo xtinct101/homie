@@ -178,7 +178,7 @@ func TestIncompleteAndExcluded(t *testing.T) {
 	s := scanCache{testRegistry{}, map[string]string{}, map[string][]string{}}
 	for _, ref := range []string{"redis:7", "redis:latest", "redis@" + d} {
 		x := ImageCheck{Image: ref}
-		s.compare(context.Background(), &x, []string{"redis@" + d})
+		s.compare(context.Background(), &x, installedImage{Digests: []string{"redis@" + d}})
 		if len(x.Candidates) != 0 || (x.Problem == "" && x.Excluded == "") {
 			t.Fatal(x)
 		}
@@ -195,5 +195,92 @@ func TestUpdateExclusions(t *testing.T) {
 	v.Protected = func() []string { return []string{"accounting"} }
 	if hit("accounting", v.updateExclusions()) == "" || hit("catalog", v.updateExclusions()) != "" {
 		t.Fatal("configured update exclusions")
+	}
+}
+
+type fakeRegistry struct {
+	digests map[string]string
+	heads   int
+}
+
+func (f *fakeRegistry) Digest(_ context.Context, r registry.Ref) (string, error) {
+	f.heads++
+	return f.digests[r.Tag], nil
+}
+func (f *fakeRegistry) Tags(context.Context, registry.Ref) ([]string, error) {
+	var out []string
+	for t := range f.digests {
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func TestPinnedByDigest(t *testing.T) {
+	sha := func(s string) string { return "sha256:" + Digest(s) }
+	many := map[string]string{"latest": sha("1.40.0")}
+	for i := range 41 {
+		v := fmt.Sprintf("1.%d.0", i)
+		many[v] = sha(v)
+	}
+	for _, c := range []struct {
+		image, label, version, want string
+		problem                     bool
+	}{
+		{image: "app@" + sha("1.38.0"), version: "1.38.0", want: "1.40.0"},
+		{image: "app@" + sha("1.40.0"), version: "1.40.0"},
+		// An inherited label must not be believed; a correct one saves requests.
+		{image: "app@" + sha("1.38.0"), label: "1.2.0", version: "1.38.0", want: "1.40.0"},
+		{image: "app@" + sha("1.3.0"), label: "1.3.0", version: "1.3.0", want: "1.40.0"},
+		{image: "app@" + sha("1.3.0"), problem: true},
+		{image: "app:1.3.0@" + sha("1.3.0"), want: "1.40.0"},
+	} {
+		reg := &fakeRegistry{digests: many}
+		x := ImageCheck{Image: c.image}
+		scanCache{reg, map[string]string{}, map[string][]string{}}.compare(context.Background(), &x, installedImage{Label: c.label})
+		got := ""
+		if len(x.Candidates) > 0 {
+			got = x.Candidates[len(x.Candidates)-1].Tag
+		}
+		if x.Version != c.version || got != c.want || (x.Problem != "") != c.problem || x.Excluded != "" || reg.heads > 20 {
+			t.Errorf("%+v: %d requests, %+v", c, reg.heads, x)
+		}
+	}
+}
+
+func TestPinnedPlanStaysPinned(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	sha := func(s string) string { return "sha256:" + Digest(s) }
+	fixture, _ := filepath.Abs("../web/testdata/lab")
+	bin := filepath.Join(dir, "lab")
+	for from, version := range map[string]string{"catalog@" + sha("1.1"): "1.1", "catalog:1.1@" + sha("1.1"): ""} {
+		script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+ *"docker inspect --format {{.Id}} {{.Image}}"*) echo 'aa123 %s %s';;
+ *"docker image inspect"*) echo '%s [] {"Labels":{"org.opencontainers.image.version":"24.04"}}';;
+ *"sha256sum"*) echo hash;;
+ *"{{json .Mounts}}"*) echo '[]';;
+ *"grep -hE "*) echo 'image: x';;
+ *"grep -E "*) ;;
+ *) exec "%s" "$@";;
+esac
+`, sha("id"), from, sha("id"), fixture)
+		if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		v := New(bin, "", nil)
+		v.reg = testRegistry{"1.1": sha("1.1"), "1.2": sha("1.2"), "2.1": sha("2.1")}
+		ctx := context.Background()
+		if err := v.CheckUpdates(ctx); err != nil {
+			t.Fatal(err)
+		}
+		x := v.Report().Checks[0]
+		if len(x.Candidates) != 2 || x.Version != version || x.Manual != "Pinned by digest" || x.Workload != "" {
+			t.Fatalf("%+v", x)
+		}
+		p, err := v.Preview(ctx, Action{What: "container", Do: "update", Guest: 110, Name: "catalog", Candidate: x.Candidates[0].Key})
+		if err != nil || p.Update.From != from || p.Update.To != "catalog:1.2@"+sha("1.2") {
+			t.Fatalf("%+v %v", p, err)
+		}
 	}
 }

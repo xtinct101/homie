@@ -111,16 +111,33 @@ func (v *View) updatePlan(ctx context.Context, l *Lab, p *Plan, c Container, a A
 				return nil, errors.New("major releases require a separate migration plan")
 			}
 			ref, err := registry.Parse(x.Image)
+			name, pin := x.Image, ""
+			if r, digest, pinErr := registry.ParsePinned(x.Image); pinErr == nil {
+				ref, err = r, nil
+				name, pin = strings.TrimSuffix(x.Image, "@"+digest), "@"+u.Digest
+				if name = strings.TrimSuffix(name, ":"+r.Tag); r.Tag == "" {
+					ref.Tag = x.Version
+				}
+				if ref.Tag == "" {
+					return nil, errors.New("unknown current version")
+				}
+			}
 			if err != nil || !shaDigest.MatchString(u.Digest) || !shaDigest.MatchString(x.ImageID) || hit(x.Image, names) != "" {
 				return nil, errors.New("invalid or protected update")
 			}
 			to := x.Image
+			if pin != "" {
+				// Stay pinned, and name the version so it can be read.
+				to = name + ":" + u.Tag + pin
+			}
 			if ref.Tag != u.Tag {
 				minor, _ := registry.Newer(ref.Tag, []string{u.Tag})
 				if minor == "" || !serviceName.MatchString(u.Tag) {
 					return nil, errors.New("incompatible version")
 				}
-				to = strings.TrimSuffix(x.Image, ":"+ref.Tag) + ":" + u.Tag
+				if pin == "" {
+					to = strings.TrimSuffix(x.Image, ":"+ref.Tag) + ":" + u.Tag
+				}
 			}
 			ref.Tag = u.Tag
 			req, cancel := context.WithTimeout(ctx, 20*time.Second)

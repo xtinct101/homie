@@ -73,7 +73,7 @@ class Deployment(unittest.TestCase):
             image = 'before' if cmd[-1] == 'original' else self.current
             healthy = not (self.fail and image == 'after')
             item = dict(Image=image, Mounts=self.mounts, RestartCount=self.restarts if image == 'after' else 0,
-                                    Config=dict(Image='app:1.0', Labels={
+                                    Config=dict(Image=self.plan['from'], Labels={
                                         'com.docker.compose.service': 'app',
                                         'com.docker.compose.project': 'media',
                                         'com.docker.compose.config-hash': 'hash'}),
@@ -142,6 +142,37 @@ class Deployment(unittest.TestCase):
         self.assertEqual(self.tags['app:1.0'], 'before')
         self.assertEqual(self.current, 'before')
         self.assertEqual(self.file.read_text(), self.original)
+
+    def pinned(self):
+        self.plan['from'] = 'app@sha256:old'
+        self.plan['to'] = 'app:1.1@sha256:target'
+        self.tags = {'app@sha256:old': 'before', 'app@sha256:target': 'after', 'app:1.1@sha256:target': 'after'}
+        self.original = self.original.replace('app:1.0', 'app@sha256:old')
+        self.file.write_text(self.original)
+
+    def test_pinned_image_stays_pinned(self):
+        self.pinned()
+        deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'after')
+        self.assertIn('"app:1.1@sha256:target" # keep', self.file.read_text())
+        self.assertIn(('docker', 'pull', 'app@sha256:target'), self.events)
+        self.assertEqual([c[3] for c in self.events if c[:2] == ('docker', 'tag')], ['homie-rollback:original'])
+
+    def test_pinned_failure_rolls_back(self):
+        self.pinned()
+        self.fail = True
+        with self.assertRaisesRegex(deploy.Refused, 'health'):
+            deploy.deploy(self.plan)
+        self.assertEqual(self.current, 'before')
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertEqual([c[3] for c in self.events if c[:2] == ('docker', 'tag')], ['homie-rollback:original'])
+
+    def test_pinned_target_must_match_approval(self):
+        self.pinned()
+        self.plan['to'] = 'app:1.1@sha256:other'
+        with self.assertRaisesRegex(deploy.Refused, 'Invalid target'):
+            deploy.deploy(self.plan)
+        self.assertFalse(any('pull' in c for c in self.events))
 
     def test_health_failure_rolls_back_stateless(self):
         self.fail = True
