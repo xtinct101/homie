@@ -1,82 +1,60 @@
-# Native monitoring in Homie
+# Monitoring and alerts
 
-Homie samples the lab from its own Go service, including when the browser is closed and no AI account is connected. It uses the existing node SSH connection and `lab` helper. No separate collector, database server, Docker socket mount or per-guest Homie installation is required. The current target is one Proxmox node with Linux guests. VM inspection needs the QEMU guest agent.
+Homie checks your lab every minute, whether or not a browser is open or an AI account is connected. There's nothing to install on your guests.
 
-## Using the dashboards
+![The Alerts page with a restarting container and a full disk](images/alerts.png)
 
-**Proxmox** shows the node, its root filesystem, storage and guest list. Expand Physical drives for the Proxmox SMART health report. Unknown means no result was provided. Successful drive inventories are reused for ten minutes. The guest page shows average network and disk transfer rates since the previous snapshot. Rates need two consecutive usable samples and are hidden after a reset, stale data or a long gap. Select a guest to see its history, power and snapshot controls and a link to its Docker host. The backup column shows the latest archive timestamp across available backup storage. It cannot verify that a restore will succeed. A VM whose reported disk usage is zero shows unknown filesystem usage.
+## What triggers an alert
 
-**Docker** follows [Komodo's project and host organization](https://komo.do/docs/deploy/compose). Search by host, stack, container or image. Select a project to manage the whole Compose project or a container for logs, ports, health, restart count and [resource use](https://docs.docker.com/reference/cli/docker/container/stats/). Docker CPU can exceed 100%. Containers outside Compose remain accessible in Containers. Registry checks run every six hours by default. Unchecked images have no confirmed update status.
+A problem has to appear in two checks in a row to open an alert. The first good reading closes it.
 
-- Start, Stop and Restart control existing containers. Stop keeps the containers and volumes.
-- View / edit opens the unexpanded YAML of a file listed by Compose. This can include inline credentials. Homie accepts UTF-8 files up to 256 KiB. It does not crawl nested includes or offer an arbitrary file browser.
-- Review save checks the selected project and binds the confirmation to the submitted bytes and original file digest. Homie transfers the edit through stdin, locks the directory, checks the original digest, validates the candidate with the project's other files, then checks the digest again before renaming. Validation uses [Compose config --quiet](https://docs.docker.com/reference/cli/docker/compose/config/). Running services keep their current configuration.
-- The guest needs Docker Compose, a POSIX shell, flock and GNU core utilities. The previous file stays on the guest with mode 0600 beside the source as `<file>.bak.<random>`. The save result shows its path. Keep these backups out of Git and remove old copies when appropriate. To revert, restore the previous contents, validate, and deploy if the change had been applied. Homie records the action and exit code without storing the YAML in its audit or monitoring history.
-- Deploy applies saved configuration with `up -d` and can recreate services. Use Docker → Updates to review a single service instead. Review all affected services in shared projects. Homie does not remove orphans.
-- Confirmation tokens are single use and expire after five minutes. A changed target, command, protected scope or membership invalidates a write preview. An external change to a project's files between saving and deploying is still possible. Deployment uses the files present at execution.
-
-The native sampler runs independently of first-run lab review. Scheduled AI checks begin only after lab review is complete. External notifications require a destination in Settings.
-
-**Alerts** shows active and acknowledged incidents, the latest daily check and the last 100 recoveries. Ask Homie opens an unsent read-only draft. Logs load on demand. Unknown data never counts as a recovery. If Homie's own host goes down it cannot send notifications during that outage.
-
-## Docker updates
-
-The Go server scans two minutes after startup and every six hours thereafter by default. Choose one, three or six hours in **Settings → Updates**. **Scan now** starts the same read-only check in the background. A second request joins the current scan. Closing the browser or switching apps leaves the scan running. Reopen Updates to see progress. A completed scan can still have incomplete checks for individual images. It looks up each running container's configured reference and immutable image ID, then reads repository digests by ID. Public registry requests use anonymous access. For a tracking tag such as `latest`, a changed digest means the published content differs. It may be a rebuild, rollback or a change for another platform. Comparable numeric tags also show the latest matching patch, minor and major candidates. LinuxServer build numbers count as part of the version, so `7.0.3.10918-ls331` is newer than `7.0.3.10918-ls330`. Other suffixes, different version shapes and common prereleases are filtered out. Version labels describe tag differences and cannot establish application compatibility.
-
-The report in `$HOMIE_DATA/updates.json` survives restarts. A failed inventory or a sample over 12 hours old disables updates. Individual registry failures and missing digests appear under **Couldn’t check**. Stopped containers are outside the scan and protected workloads are excluded. For an image pinned by digest only, Homie looks for the version tag that points to that digest, checking the image’s own version label and up to 15 of the newest versions, then compares newer versions from there. Updating it keeps the pin and adds the version: `app:1.2@sha256:…`. AI managed can update pinned images the same way. **Later** defers a candidate for seven days. **Skip** lasts for that deployed image and target digest. **Resume** reverses either choice. Decisions and reviews survive up to 30 days of missing coverage.
-
-Alerts shows a maintenance summary separate from incidents. With a destination configured, scheduled scans send at most one routine summary per day when changes or incomplete checks exist. The optional daily AI check can research up to five unreviewed candidates per run. It saves reviews with HTTPS sources and flags urgent findings for immediate notification when processed. These are AI assessments. Review the linked advisory before acting. Coverage depends on the runtime's research tools. **Ask Homie** opens a read-only draft.
-
-### Automatic maintenance
-
-**Manual** is the default and stops all scheduled deployments, including overrides. In **Settings → Updates**, choose an automatic mode and explicitly select the services that can restart in the window and be put back if an update fails. Each can inherit the global mode, specify its own mode or stay manual. Enrollment follows the guest, Compose project, service and registry repository across container recreation. A new service is manual. Saving the policy clears previous AI decisions. Changing chat permissions never enables automatic deployment.
-
-- **Rules based** allows numeric patch releases without an AI account, only for services with a passing health check, no writable data and no digest pin.
-- **AI managed** also allows minor releases, services without a Docker health check, apps with their own data and images pinned by digest. The read-only daily check returns one recommendation per candidate. Only UPDATE with an HTTPS source, a matching candidate and container, and a completed check with no findings can qualify. The other possible decisions are DEFER, REQUIRE_APPROVAL and EXCLUDE. Recommendations expire after 24 hours. A failed, interrupted or steered check cannot authorize updates. The schedule and the reviewing runtime must still be available. A link is evidence supplied by the model. Homie does not independently validate the contents of that advisory.
-- Neither mode accepts tracking tags such as `latest`, digest-only changes, major releases, protected projects, scaled services, failing health checks, writable folders Homie can't back up or containers whose network other containers use, such as a VPN container. Settings shows the reason next to each service. Scheduled updates also refuse more than 10 GB of app data, because the app is stopped while Homie copies it. There is no generic live playback detector. Choose a window where interruption is acceptable.
-- The default wait is 48 hours of observation of the exact candidate by Homie. The clock starts at detection, independent of the upstream publication date. A missing candidate or a stale scan resets the wait. The default window is 03:00–05:00 in the server time zone shown in Settings. Windows can cross midnight. An 08:00 daily recommendation can apply the following morning. Run the daily check from Settings → Lab to obtain fresh decisions after a policy change.
-- Homie checks for a window every minute and runs at most one batch per window. It requires fresh monitoring without critical incidents. Before starting each deployment it checks the current registry digest, inventory, protection, policy, decision and mount state. It prefers a qualifying patch when both a patch and minor release qualify. Services run sequentially. A service that is refused before anything changes, for example because the backup doesn't fit, is held and tried again in the next window. A failed deployment ends the batch. A started deployment may finish after the window closes.
-- The private `automation.json` journal stores the policy, recommendations, window, pauses and 100 recent maintenance results. Homie records a pause before execution and clears it on verified success. A failure, rollback or interrupted write requires review and explicit clearance in Settings → Updates. See Docker → Updates for recent outcomes and Settings → Activity for the audit trail. Configured notifications can send a batch summary.
-
-### Reviewing and recovering an update
-
-- Manual updates require one running Compose replica and a fresh scan. If a Docker health check exists, it must pass before deployment. Without one, Homie runs its own check, described below. Protected projects (including names containing `-live` or `live-trading`), major releases, local builds and unknown backups need separate handling. Review shows the writable destinations and any blockers. A blocked review has no execution token. Ask Homie opens a read-only draft. A new tag requires one unambiguous literal image line. A single root Compose file can directly include `compose/<service>.yml` or `.yaml` as a plain list item. Homie hashes and backs up both files and edits only the service file. Variable, nested and shared references need separate review.
-- The preview binds the verification method, container, image ID, project file hashes, writable mount destinations and target digest. Confirmation rechecks those values and the registry. The guest checks its running configuration against the [Compose service hash](https://github.com/docker/compose/blob/main/cmd/compose/config.go), pulls the approved digest and checks the resolved model before applying only the selected service. The target tag on the Docker host is updated. Other containers are left running. External writers should avoid changing files or tags during deployment.
-- The guest needs Python 3.9+, GNU coreutils, GNU tar for data backups and Compose with JSON config, service hashes and health waits. No Homie daemon is installed on the guest. A clean service stop is required to archive writable data: local volumes, `/config` bind directories and folders inside the project directory. The guest compares the archives against the stopped data. Media folders are left alone, neither backed up nor restored: bind mounts named like a library (`/movies`, `/tv`, `/music`, `/books`, `/downloads`, `/media` and similar) and `/data` when the app also has `/config`. Other writable bind paths, folders shared with another running container and disks mounted inside app data block the update. External databases, writable container layers, network filesystems and application-specific migrations need independent protection.
-- Homie checks the exact image ID, running state, passing health checks and zero restarts. Without a Docker health check, it notes which of the container's TCP ports serve a web page before the update, waits up to about four minutes for the same ports to respond again without a server error, then samples the container every three seconds for 30 seconds. Any new health check must pass. An app can pass this and still be broken inside, so test it yourself.
-- If the checks fail, Homie puts the old version back. For a service with its own data, it stops the new version, checks that the backup is intact, restores the data and only then starts the old image, because an old version may not read data the new one migrated. Anything the new version wrote in those minutes is lost. Media folders and external databases are not restored. If any step fails, Homie leaves the backup in place, reports that manual recovery is needed and pauses the service.
-- Recent actions and the lab Git repository's `deployments/` records track the outcome and recovery location when available. Guest backups remain private under `/var/backups/homie/`. Check `plan.json`, the numbered Compose copies and, where present, `mounts.json` and the corresponding tar archives. The old image is retained as `homie-rollback:<container-id>`. Before manual recovery, verify the backups and stop writers. Follow the application's restore procedure, restore matching configuration and image, and verify health and data before resuming traffic. Keep enough disk space. Homie keeps the three newest backups of verified automatic updates for each service and removes older ones with their rollback image. Backups from manual and failed updates stay until you remove them.
-
-## Agent awareness
-
-Both agent runtimes receive the same built-in capability guide on each turn, including resumed chats and labs with customized instructions. `lab monitor capabilities` returns that guide, the installed binary version, sample times and selected non-secret settings. `lab monitor updates` returns the last scan with a freshness flag. A configured notification destination does not establish delivery. Use the Settings test to verify it.
-
-## Measurements and thresholds
-
-- One poll per minute, up to four concurrent Docker probes. The UI reuses the snapshot. A failed cluster refresh retains the previous reading and marks it stale. A failed guest probe shows an error. IP and autostart configuration refresh every ten minutes. Backup archives and schedules refresh every fifteen minutes.
-- Two consecutive bad polls open an incident. The first good reading resolves it. Homie sends notifications on opening, severity changes and recovery when a destination is configured. Alerts cover unavailable sources, offline nodes and storage, stopped autostart guests, unhealthy or restarting containers, failed exits and capacity. CPU and memory warn at 90%, disk at 85%, all three are critical at 95%.
-- Guests in enabled daily backup jobs with explicit guest lists or all guests and exclusions warn after 26 hours without an archive. Homie recognizes `daily` and a single daily clock time. Pool membership and complex schedules are outside this check.
-- Numeric history lives in daily JSONL files. The API limits queries to seven days. Charts shorten the displayed window and relabel the time axis when only recent readings exist. Whole expired files rotate daily. The current incident snapshot survives restarts. Daily AI checks run separately. A missing or malformed findings block or failed turn produces an incomplete check.
-- `lab monitor alerts` reads incident state. `lab monitor history guest/110 24h` returns timestamped peak percentages in CPU, memory and disk order. Negative values indicate missing measurements. Other keys include `node/pve`, `storage/pve/local` and `container/110/<full-id>`.
-
-## Extending the app
-
-| Area | Code |
+| Problem | Level |
 | --- | --- |
-| Guest and workload collection | `internal/labview/proxmox.go`, `docker.go` and the shared snapshot in `labview.go` |
-| Actions and files | `internal/labview/actions.go`, `compose.go` and `internal/web/actions.go` |
-| Scheduled updates | `internal/store/automation.go`, `internal/web/update_policy.go` and `internal/web/maintenance.go` |
-| Registry and update checks | `internal/registry`, `internal/labview/updates.go` and `internal/web/updates.go` |
-| Reviewed service deployments | `internal/labview/deploy.go` and embedded `deploy.py` |
-| Agent capability guide | `internal/agent/capabilities.go` and `cmd/homie/main.go` |
-| History and incident evaluation | `internal/monitor/history.go` and `alerts.go` |
-| Scheduling and authenticated reads | `internal/web/jobs.go` and `monitor.go` |
-| Embedded browser pages | `internal/web/static/proxmox.js`, `docker.js` and shared `monitor.js` |
+| CPU or memory at 90% or more on the node or a guest | Warning, critical at 95% |
+| Disk or storage at 85% or more | Warning, critical at 95% |
+| Node offline, storage unavailable, or the inventory can't be read | Critical |
+| A guest set to start at boot isn't running | Critical |
+| A drive's SMART health is failing | Critical |
+| A container is unhealthy, restarting, dead or exited with an error | Warning |
+| No backup in 26 hours for a guest in a daily backup job | Warning |
+| Docker, drives or backups can't be read | Warning |
 
-Add a reader and a page for a new domain. Use the existing snapshot, range query, incident and confirmation paths where they fit. The current numeric format covers CPU, memory and disk. Extend it only for a concrete new metric.
+These limits are fixed in this version.
 
-## Upgrading from Pulse
+Homie never treats missing data as good news. If a check fails, open alerts stay open.
 
-Rebuild with the existing deployment script. The old `--no-pulse` argument remains a no-op for compatibility. The installer leaves old Pulse resources and hand-edited lab instructions intact. Review custom notes that reference `lab pulse`. Historical Pulse samples are not imported.
+**What it can't see:**
+- Disk usage inside most VMs, because Proxmox doesn't report it.
+- Late backups for jobs that use a pool or a schedule other than once a day.
+- Its own outage. If the node or the Homie LXC goes down, no alert is sent, so use an outside uptime monitor if that matters to you.
 
-Before retiring Pulse, compare representative readings, verify backup coverage and test notifications, recovery and a Homie restart. Check for duplicate alerts from a still-running Pulse instance. Keep the previous binary, data and credentials until the new deployment is verified. Decommission the old service and revoke its dedicated token separately.
+## The Alerts page
+
+**Active** also includes findings from the [daily AI check](assistant.md#daily-check) and new Homie releases. **Acknowledge** moves an incident out of the way until it's resolved. If the problem returns later, it opens as a new alert. **Dismiss** hides a daily check finding or a release notice. Homie also tells you here if the daily check can't start or phone alerts aren't arriving. **Resolved** keeps the last 100 incidents.
+
+## Get alerts on your phone
+
+Open **Settings → Lab → Notifications**, paste one destination, select **Save**, then **Send a test**.
+
+| Service | What to paste |
+| --- | --- |
+| [ntfy](https://ntfy.sh) | A topic name such as `my-lab-x7k2p9`, or the full URL of a topic on your own server |
+| Discord | A channel webhook URL |
+| Telegram | `https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>` |
+
+Anyone who knows a topic name on ntfy.sh can read its messages, so choose one that's hard to guess. Messages include guest, container and command names.
+
+Homie sends a notification when:
+- an alert opens, changes level or closes
+- an approval has waited 90 seconds
+- the daily check finishes or can't start
+- Docker updates are available (once a day at most) or scheduled maintenance ran
+- a new Homie release is out
+
+If a message can't be delivered, Homie tries again for about 20 minutes. If it still fails, **Alerts** shows the reason.
+
+Links in notifications open Homie, so your phone must be on your network or VPN.
+
+## History
+
+Homie keeps seven days of CPU, memory and disk readings, viewable over 1 hour, 24 hours or 7 days. Gaps in a chart mean there was no reading. Older data is deleted automatically.
